@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -53,9 +54,8 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture(scope="session")
-def base_url():
-    _ensure_test_database()
+@contextmanager
+def _run_server(env_overrides: dict[str, str], log_name: str):
     port = _free_port()
     env = os.environ.copy()
     env.update(
@@ -73,7 +73,8 @@ def base_url():
             "PYTHONUNBUFFERED": "1",
         }
     )
-    log_path = ROOT / "test-server.log"
+    env.update(env_overrides)
+    log_path = ROOT / log_name
     log_file = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
         [
@@ -97,28 +98,45 @@ def base_url():
     url = f"http://127.0.0.1:{port}"
     deadline = time.time() + 20
     last_error = None
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            log_file.close()
-            out = log_path.read_text(encoding="utf-8", errors="replace")
-            raise RuntimeError(f"server exited early: {out}")
-        try:
-            r = httpx.get(f"{url}/healthz", timeout=1.0)
-            if r.status_code == 200:
-                break
-        except Exception as exc:
-            last_error = exc
-        time.sleep(0.2)
-    else:
-        proc.terminate()
-        raise RuntimeError(f"server did not start: {last_error}")
-    yield url
-    proc.terminate()
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    log_file.close()
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                log_file.close()
+                out = log_path.read_text(encoding="utf-8", errors="replace")
+                raise RuntimeError(f"server exited early: {out}")
+            try:
+                r = httpx.get(f"{url}/healthz", timeout=1.0)
+                if r.status_code == 200:
+                    break
+            except Exception as exc:
+                last_error = exc
+            time.sleep(0.2)
+        else:
+            proc.terminate()
+            raise RuntimeError(f"server did not start: {last_error}")
+        yield url
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if not log_file.closed:
+            log_file.close()
+
+
+@pytest.fixture(scope="session")
+def base_url():
+    _ensure_test_database()
+    with _run_server({}, "test-server.log") as url:
+        yield url
+
+
+@pytest.fixture(scope="session")
+def eval_disabled_url(base_url):
+    with _run_server({"ENABLE_EVAL": "false"}, "test-server-eval-disabled.log") as url:
+        yield url
 
 
 @pytest_asyncio.fixture(autouse=True)

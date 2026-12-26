@@ -1,8 +1,18 @@
+from datetime import datetime, timedelta, timezone
+
 import jwt
 import pytest
 
 from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD, JWT_SECRET
 from tests.helpers import auth, register
+
+
+def _assert_error_shape(body, code):
+    assert set(body) == {"error"}
+    assert set(body["error"]) == {"code", "message", "details"}
+    assert body["error"]["code"] == code
+    assert isinstance(body["error"]["message"], str)
+    assert body["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -63,19 +73,129 @@ async def test_admin_seeded_from_env(client):
 
 
 @pytest.mark.asyncio
+async def test_register_and_login_public_roles(client):
+    for i, role in enumerate(("customer", "restaurant", "rider")):
+        email = f"role-{role}@test.local"
+        body = {
+            "email": email,
+            "password": "password123",
+            "role": role,
+            "lat": 28.47 + i * 0.001,
+            "lng": 77.50,
+        }
+        if role == "rider":
+            body["capacity"] = 3
+        reg = await client.post("/api/auth/register", json=body)
+        assert reg.status_code == 201, reg.text
+        assert set(reg.json()) == {"id", "token"}
+        payload = jwt.decode(reg.json()["token"], JWT_SECRET, algorithms=["HS256"])
+        assert payload["role"] == role
+        assert payload["sub"] == reg.json()["id"]
+
+        login = await client.post(
+            "/api/auth/login", json={"email": email, "password": "password123"}
+        )
+        assert login.status_code == 200, login.text
+        assert set(login.json()) == {"id", "token"}
+        assert login.json()["id"] == reg.json()["id"]
+        login_payload = jwt.decode(login.json()["token"], JWT_SECRET, algorithms=["HS256"])
+        assert login_payload["role"] == role
+
+
+@pytest.mark.asyncio
+async def test_wrong_role_returns_403(client):
+    customer = await register(client, "customer")
+    restaurant = await register(client, "restaurant")
+    for token in (customer["token"], restaurant["token"]):
+        r = await client.get("/api/admin/delays", headers=auth(token))
+        assert r.status_code == 403
+        _assert_error_shape(r.json(), "FORBIDDEN")
+        assert r.json()["error"]["details"] == {}
+
+    # A customer cannot call a rider-only route, even with a valid token.
+    r = await client.post(
+        f"/api/riders/{customer['id']}/location",
+        json={"lat": 28.47, "lng": 77.5},
+        headers=auth(customer["token"]),
+    )
+    assert r.status_code == 403
+    _assert_error_shape(r.json(), "FORBIDDEN")
+
+
+@pytest.mark.asyncio
+async def test_bad_token_returns_401(client):
+    expired = jwt.encode(
+        {
+            "sub": "00000000-0000-0000-0000-000000000001",
+            "role": "customer",
+            "iat": int((datetime.now(timezone.utc) - timedelta(hours=2)).timestamp()),
+            "exp": int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()),
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+    wrong_secret = jwt.encode(
+        {
+            "sub": "00000000-0000-0000-0000-000000000001",
+            "role": "customer",
+            "exp": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+        },
+        "wrong-secret-that-is-at-least-32-bytes-long",
+        algorithm="HS256",
+    )
+    cases = [
+        {},
+        {"Authorization": "Bearer"},
+        {"Authorization": "Bearer not-a-token"},
+        {"Authorization": "Token abc.def.ghi"},
+        {"Authorization": f"Bearer {expired}"},
+        {"Authorization": f"Bearer {wrong_secret}"},
+    ]
+    for headers in cases:
+        r = await client.get("/api/admin/delays", headers=headers)
+        assert r.status_code == 401, (headers, r.text)
+        _assert_error_shape(r.json(), "UNAUTHENTICATED")
+
+
+@pytest.mark.asyncio
 async def test_validation_and_not_found_error_shape(client):
+    # Bad body: missing required fields and invalid role.
     r = await client.post("/api/auth/register", json={"email": "not-an-email"})
     assert r.status_code == 422
     body = r.json()
-    assert set(body) == {"error"}
-    assert body["error"]["code"] == "VALIDATION_ERROR"
-    assert set(body["error"]) == {"code", "message", "details"}
+    _assert_error_shape(body, "VALIDATION_ERROR")
     assert isinstance(body["error"]["details"], list)
+    assert body["error"]["details"]
+    for item in body["error"]["details"]:
+        assert set(item) == {"loc", "msg", "type"}
 
+    r = await client.post(
+        "/api/auth/register",
+        json={"email": "x@test.local", "password": "password123", "role": "admin"},
+    )
+    assert r.status_code == 422
+    _assert_error_shape(r.json(), "VALIDATION_ERROR")
+
+    # Malformed JSON is also a validation error in the standard shape.
+    r = await client.post(
+        "/api/auth/register",
+        content="{not-json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 422
+    _assert_error_shape(r.json(), "VALIDATION_ERROR")
+
+    # Unknown route.
     r = await client.get("/api/does-not-exist")
     assert r.status_code == 404
-    assert r.json()["error"]["code"] == "NOT_FOUND"
+    body = r.json()
+    _assert_error_shape(body, "NOT_FOUND")
+    assert body["error"]["details"] == {}
+
+    r = await client.get("/totally-unknown")
+    assert r.status_code == 404
+    _assert_error_shape(r.json(), "NOT_FOUND")
 
     r = await client.get("/api/eval/actors")
     assert r.status_code == 405
-    assert r.json()["error"]["code"] == "METHOD_NOT_ALLOWED"
+    _assert_error_shape(r.json(), "METHOD_NOT_ALLOWED")

@@ -1,3 +1,4 @@
+import httpx
 import jwt
 import pytest
 
@@ -48,3 +49,40 @@ async def test_eval_restaurants_placed_at_near(client, db):
     )
     assert row["lat"] == pytest.approx(28.47)
     assert row["lng"] == pytest.approx(77.5)
+
+
+@pytest.mark.asyncio
+async def test_eval_request_validation_standard_shape(client):
+    r = await client.post(
+        "/api/eval/actors",
+        json={"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 999, "lng": 0}},
+    )
+    assert r.status_code == 422
+    body = r.json()
+    assert set(body) == {"error"}
+    assert set(body["error"]) == {"code", "message", "details"}
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert isinstance(body["error"]["details"], list)
+
+
+@pytest.mark.asyncio
+async def test_eval_disabled_returns_404_error_shape(eval_disabled_url, db):
+    async with httpx.AsyncClient(base_url=eval_disabled_url, timeout=15.0) as client:
+        r = await client.post(
+            "/api/eval/actors",
+            json={
+                "riders": 1,
+                "restaurants": 1,
+                "customers": 1,
+                "near": {"lat": 28.47, "lng": 77.5},
+                "rider_capacity": 2,
+            },
+        )
+        assert r.status_code == 404
+        body = r.json()
+        assert set(body) == {"error"}
+        assert set(body["error"]) == {"code", "message", "details"}
+        assert body["error"]["code"] == "NOT_FOUND"
+        assert body["error"]["details"] == {}
+        count = await db.fetchval("SELECT count(*) FROM actors WHERE role <> 'admin'")
+        assert count == 0

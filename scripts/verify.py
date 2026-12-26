@@ -24,7 +24,7 @@ def main() -> int:
 
     print("== race tests ==", flush=True)
     race = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_race.py"],
+        [sys.executable, "-m", "pytest", "-q", "tests/test_dispatch_race.py"],
         cwd=ROOT,
     )
     if race.returncode != 0:

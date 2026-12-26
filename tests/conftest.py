@@ -16,7 +16,7 @@ DB_URL = "postgresql+asyncpg://postgres@127.0.0.1:5432/tomato_test"
 ASYNC_DB_URL = "postgresql://postgres@127.0.0.1:5432/tomato_test"
 REDIS_URL = "redis://127.0.0.1:6379/1"
 
-JWT_SECRET = "test-jwt-secret"
+JWT_SECRET = "test-jwt-secret-0123456789abcdef"
 WEBHOOK_SECRET = "test-webhook-secret"
 ADMIN_EMAIL = "admin@test.local"
 ADMIN_PASSWORD = "admin-password"

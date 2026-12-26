@@ -2,10 +2,21 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.config import settings
-from app.db import check_db, engine, init_schema
+from app.auth.routes import router as auth_router
+from app.auth.service import seed_admin
+from app.db import SessionLocal, check_db, engine, init_schema
+from app.errors import (
+    AppError,
+    app_error_handler,
+    error_response,
+    http_exception_handler,
+    validation_error_handler,
+)
+from app.eval.routes import router as eval_router
 from app.redis import check_redis, close_redis
 
 logger = logging.getLogger("tomato")
@@ -14,12 +25,23 @@ logger = logging.getLogger("tomato")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_schema()
+    async with SessionLocal() as session:
+        await seed_admin(session)
     yield
     await close_redis()
     await engine.dispose()
 
 
 app = FastAPI(title="Tomato Dispatch", version="0.1.0", lifespan=lifespan)
+app.add_exception_handler(AppError, app_error_handler)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
+app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc):
+    logger.exception("unhandled error")
+    return error_response(500, "INTERNAL_ERROR", "Internal server error")
 
 
 @app.get("/healthz")
@@ -31,3 +53,7 @@ async def healthz():
         logger.exception("health check failed")
         return JSONResponse(status_code=503, content={"status": "unhealthy"})
     return {"status": "ok", "db": "ok", "redis": "ok"}
+
+
+app.include_router(auth_router)
+app.include_router(eval_router)

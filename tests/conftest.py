@@ -47,6 +47,8 @@ def base_url():
             "PYTHONUNBUFFERED": "1",
         }
     )
+    log_path = ROOT / "test-server.log"
+    log_file = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -62,7 +64,7 @@ def base_url():
         ],
         cwd=ROOT,
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=log_file,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -71,7 +73,8 @@ def base_url():
     last_error = None
     while time.time() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            log_file.close()
+            out = log_path.read_text(encoding="utf-8", errors="replace")
             raise RuntimeError(f"server exited early: {out}")
         try:
             r = httpx.get(f"{url}/healthz", timeout=1.0)
@@ -89,6 +92,7 @@ def base_url():
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+    log_file.close()
 
 
 @pytest_asyncio.fixture(autouse=True)

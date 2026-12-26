@@ -17,6 +17,8 @@ from app.errors import (
     validation_error_handler,
 )
 from app.eval.routes import router as eval_router
+from app.orders.routes import router as orders_router
+from app.payments.routes import router as payments_router
 from app.redis import check_redis, close_redis
 
 logger = logging.getLogger("tomato")
@@ -57,3 +59,5 @@ async def healthz():
 
 app.include_router(auth_router)
 app.include_router(eval_router)
+app.include_router(orders_router)
+app.include_router(payments_router)

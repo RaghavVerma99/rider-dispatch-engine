@@ -220,8 +220,9 @@ async def update_order_status(
     result_order = None
 
     async with session.begin():
+        # Lock order first (lock order: orders -> offers -> riders), then each
+        # transition is a single conditional UPDATE on the expected current state.
         row = await _lock_order(session, order_id)
-        current = row["status"]
 
         if actor.role == "customer" and row["customer_id"] != actor.id:
             raise AppError(403, "FORBIDDEN", "You do not own this order")
@@ -231,25 +232,25 @@ async def update_order_status(
             raise AppError(403, "FORBIDDEN", "You do not own this order")
 
         if target_status == "ACCEPTED":
-            if current != "PLACED":
-                raise AppError(409, "ILLEGAL_TRANSITION", f"Cannot accept an order in {current}")
-            if row["payment_status"] != "PAID":
-                raise AppError(409, "PAYMENT_REQUIRED", "Order must be paid before acceptance")
             updated = (
                 await session.execute(
                     text(
                         """
                         UPDATE orders SET status = 'ACCEPTED', accepted_at = now()
-                        WHERE id = :id AND status = 'PLACED'
+                        WHERE id = :id AND status = 'PLACED' AND payment_status = 'PAID'
                         RETURNING *
                         """
                     ),
                     {"id": order_id},
                 )
             ).mappings().first()
+            if updated is None:
+                if row["status"] == "PLACED" and row["payment_status"] != "PAID":
+                    raise AppError(409, "PAYMENT_REQUIRED", "Order must be paid before acceptance")
+                raise AppError(
+                    409, "ILLEGAL_TRANSITION", f"Cannot accept an order in {row['status']}"
+                )
         elif target_status == "READY":
-            if current != "ACCEPTED":
-                raise AppError(409, "ILLEGAL_TRANSITION", f"Cannot mark ready an order in {current}")
             updated = (
                 await session.execute(
                     text(
@@ -262,10 +263,12 @@ async def update_order_status(
                     {"id": order_id},
                 )
             ).mappings().first()
+            if updated is None:
+                raise AppError(
+                    409, "ILLEGAL_TRANSITION", f"Cannot mark ready an order in {row['status']}"
+                )
             should_enqueue = True
         elif target_status == "PICKED_UP":
-            if current != "READY":
-                raise AppError(409, "ILLEGAL_TRANSITION", f"Cannot pick up an order in {current}")
             updated = (
                 await session.execute(
                     text(
@@ -278,9 +281,11 @@ async def update_order_status(
                     {"id": order_id, "rider_id": actor.id},
                 )
             ).mappings().first()
+            if updated is None:
+                raise AppError(
+                    409, "ILLEGAL_TRANSITION", f"Cannot pick up an order in {row['status']}"
+                )
         elif target_status == "DELIVERED":
-            if current != "PICKED_UP":
-                raise AppError(409, "ILLEGAL_TRANSITION", f"Cannot deliver an order in {current}")
             updated = (
                 await session.execute(
                     text(
@@ -293,62 +298,61 @@ async def update_order_status(
                     {"id": order_id, "rider_id": actor.id},
                 )
             ).mappings().first()
-            if updated is not None:
-                await _release_rider_slot(session, actor.id)
+            if updated is None:
+                raise AppError(
+                    409, "ILLEGAL_TRANSITION", f"Cannot deliver an order in {row['status']}"
+                )
+            await _release_rider_slot(session, actor.id)
         elif target_status == "CANCELLED":
-            if actor.role == "customer":
-                allowed_current = {"PLACED", "ACCEPTED"}
-            else:
-                allowed_current = {"PLACED", "ACCEPTED", "READY"}
-            if current not in allowed_current:
-                raise AppError(409, "ILLEGAL_TRANSITION", f"Cannot cancel an order in {current}")
+            allowed_sql = (
+                "status IN ('PLACED', 'ACCEPTED')"
+                if actor.role == "customer"
+                else "status IN ('PLACED', 'ACCEPTED', 'READY')"
+            )
             updated = (
                 await session.execute(
                     text(
-                        """
-                        UPDATE orders SET status = 'CANCELLED'
-                        WHERE id = :id AND status = :current
-                        RETURNING *
-                        """
+                        f"UPDATE orders SET status = 'CANCELLED' WHERE id = :id AND {allowed_sql} "
+                        "RETURNING *"
                     ),
-                    {"id": order_id, "current": current},
+                    {"id": order_id},
                 )
             ).mappings().first()
-            if updated is not None:
-                pending_offer = (
+            if updated is None:
+                raise AppError(
+                    409, "ILLEGAL_TRANSITION", f"Cannot cancel an order in {row['status']}"
+                )
+            pending_offer = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, rider_id FROM offers
+                        WHERE order_id = :order_id AND status = 'pending'
+                        FOR UPDATE
+                        """
+                    ),
+                    {"order_id": order_id},
+                )
+            ).mappings().first()
+            if pending_offer is not None:
+                cancelled = (
                     await session.execute(
                         text(
                             """
-                            SELECT id, rider_id FROM offers
-                            WHERE order_id = :order_id AND status = 'pending'
-                            FOR UPDATE
+                            UPDATE offers SET status = 'cancelled'
+                            WHERE id = :offer_id AND status = 'pending'
+                            RETURNING rider_id
                             """
                         ),
-                        {"order_id": order_id},
+                        {"offer_id": pending_offer["id"]},
                     )
                 ).mappings().first()
-                if pending_offer is not None:
-                    cancelled = (
-                        await session.execute(
-                            text(
-                                """
-                                UPDATE offers SET status = 'cancelled'
-                                WHERE id = :offer_id AND status = 'pending'
-                                RETURNING rider_id
-                                """
-                            ),
-                            {"offer_id": pending_offer["id"]},
-                        )
-                    ).mappings().first()
-                    if cancelled is not None:
-                        await _release_rider_slot(session, cancelled["rider_id"])
-                elif row["rider_id"] is not None:
-                    await _release_rider_slot(session, row["rider_id"])
+                if cancelled is not None:
+                    await _release_rider_slot(session, cancelled["rider_id"])
+            elif updated["rider_id"] is not None:
+                await _release_rider_slot(session, updated["rider_id"])
         else:
             raise AppError(409, "ILLEGAL_TRANSITION", "Unsupported transition")
-
-        if updated is None:
-            raise AppError(409, "ILLEGAL_TRANSITION", f"Illegal transition {current} -> {target_status}")
 
         await _add_event(session, order_id, "status", {"status": target_status})
         result_order = order_to_dict(updated)

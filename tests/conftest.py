@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import httpx
@@ -13,9 +14,32 @@ import pytest_asyncio
 from redis.asyncio import Redis
 
 ROOT = Path(__file__).resolve().parents[1]
-DB_URL = "postgresql+asyncpg://postgres@127.0.0.1:5432/tomato_test"
-ASYNC_DB_URL = "postgresql://postgres@127.0.0.1:5432/tomato_test"
-REDIS_URL = "redis://127.0.0.1:6379/1"
+ASYNC_DB_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/tomato_test"
+)
+if ASYNC_DB_URL.startswith("postgresql+asyncpg://"):
+    ASYNC_DB_URL = "postgresql://" + ASYNC_DB_URL[len("postgresql+asyncpg://") :]
+DB_URL = "postgresql+asyncpg://" + ASYNC_DB_URL[len("postgresql://") :]
+REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6379/1")
+
+
+def _ensure_test_database() -> None:
+    parts = urlsplit(ASYNC_DB_URL)
+    dbname = parts.path.lstrip("/")
+    admin_url = urlunsplit((parts.scheme, parts.netloc, "/postgres", "", ""))
+
+    async def run():
+        conn = await asyncpg.connect(admin_url)
+        try:
+            exists = await conn.fetchval(
+                "SELECT 1 FROM pg_database WHERE datname = $1", dbname
+            )
+            if not exists:
+                await conn.execute(f'CREATE DATABASE "{dbname}"')
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
 
 JWT_SECRET = "test-jwt-secret-0123456789abcdef"
 WEBHOOK_SECRET = "test-webhook-secret"
@@ -31,6 +55,7 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="session")
 def base_url():
+    _ensure_test_database()
     port = _free_port()
     env = os.environ.copy()
     env.update(

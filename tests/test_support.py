@@ -1,9 +1,14 @@
+import json
+import threading
+import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 from app.support.service import answer_is_grounded
-from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD
+from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD, _run_server
 from tests.helpers import (
     auth,
     eval_actors,
@@ -260,3 +265,169 @@ async def test_admin_delays_classification_rules(client, db):
     assert r.status_code == 403
     r = await client.get("/api/admin/delays")
     assert r.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_support_never_reads_another_customers_order(client, db):
+    actors = await eval_actors(client, riders=1, restaurants=1, customers=1)
+    restaurant = actors["restaurants"][0]
+    owner = actors["customers"][0]
+    other = await register(client, "customer")
+
+    r, _, _ = await place_order(client, owner["token"], restaurant["id"])
+    assert r.status_code == 201
+    owner_order = r.json()
+
+    # Explicitly asking for another customer's order does not reveal it.
+    r = await client.post(
+        "/api/support/ask",
+        json={"question": "Where is this order?", "order_id": owner_order["id"]},
+        headers=auth(other["token"]),
+    )
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "NOT_FOUND"
+
+    # Without an order id, the lookup is still scoped to the caller and does not
+    # fall back to the other customer's open order.
+    r = await client.post(
+        "/api/support/ask",
+        json={"question": "What is my latest order?"},
+        headers=auth(other["token"]),
+    )
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "NOT_FOUND"
+
+    other_order = None
+    r, _, _ = await place_order(client, other["token"], restaurant["id"])
+    assert r.status_code == 201
+    other_order = r.json()
+    r = await client.post(
+        "/api/support/ask",
+        json={"question": "What is my latest order?"},
+        headers=auth(other["token"]),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["facts"]["order_id"] == other_order["id"]
+    assert r.json()["facts"]["order_id"] != owner_order["id"]
+
+    # And the owner cannot ask about the other customer's order either.
+    r = await client.post(
+        "/api/support/ask",
+        json={"question": "Where?", "order_id": other_order["id"]},
+        headers=auth(owner["token"]),
+    )
+    assert r.status_code == 404
+
+
+class _FakeLLM:
+    def __init__(self):
+        self.answer = ""
+        self.delay = 0.0
+        self.calls = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                outer.calls += 1
+                if outer.delay:
+                    time.sleep(outer.delay)
+                body = json.dumps(
+                    {"choices": [{"message": {"content": outer.answer}}]}
+                ).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_support_llm_grounding_and_timeout_fallback(db):
+    fake = _FakeLLM()
+    try:
+        with _run_server(
+            {"LLM_BASE_URL": fake.base_url, "LLM_MODEL": "fake-model"},
+            "test-server-llm.log",
+        ) as url:
+            async with httpx.AsyncClient(base_url=url, timeout=15.0) as client:
+                actors = await eval_actors(
+                    client, riders=1, restaurants=1, customers=1
+                )
+                restaurant = actors["restaurants"][0]
+                customer = actors["customers"][0]
+                r, _, _ = await place_order(
+                    client, customer["token"], restaurant["id"]
+                )
+                assert r.status_code == 201, r.text
+                order = r.json()
+                headers = auth(customer["token"])
+                payload = {"question": "Where is my order?", "order_id": order["id"]}
+
+                # LLM wording that states a different status is rejected.
+                fake.answer = "Your order is DELIVERED."
+                ask = await client.post(
+                    "/api/support/ask", json=payload, headers=headers
+                )
+                assert ask.status_code == 200, ask.text
+                body = ask.json()
+                assert fake.calls == 1
+                assert body["facts"]["status"] == "PLACED"
+                assert "PLACED" in body["answer"]
+                assert "DELIVERED" not in body["answer"]
+                assert body["answer"] == (
+                    f"Your order {order['id']} is currently PLACED. "
+                    "Payment is PENDING. Delay reason: PAYMENT_PENDING."
+                )
+
+                # Grounded LLM wording is used as the answer.
+                fake.answer = "Order update: it is currently PLACED with payment PENDING."
+                ask2 = await client.post(
+                    "/api/support/ask", json=payload, headers=headers
+                )
+                assert ask2.status_code == 200, ask2.text
+                assert fake.calls == 2
+                assert ask2.json()["answer"] == fake.answer
+                assert ask2.json()["facts"]["status"] == "PLACED"
+
+                # Slow LLM (> 5 s) times out and falls back to the template.
+                fake.answer = "Your order is PLACED."
+                fake.delay = 6.5
+                started = time.monotonic()
+                ask3 = await client.post(
+                    "/api/support/ask", json=payload, headers=headers
+                )
+                elapsed = time.monotonic() - started
+                assert ask3.status_code == 200, ask3.text
+                assert 4.5 <= elapsed < 8.0, elapsed
+                body3 = ask3.json()
+                assert fake.calls == 3
+                assert body3["facts"]["status"] == "PLACED"
+                assert body3["answer"] == (
+                    f"Your order {order['id']} is currently PLACED. "
+                    "Payment is PENDING. Delay reason: PAYMENT_PENDING."
+                )
+    finally:
+        fake.close()

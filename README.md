@@ -7,7 +7,7 @@ Live: not deployed from this environment (no hosting credentials) · API docs: `
 ## Three-line description
 Tomato Dispatch is a single FastAPI backend backed by PostgreSQL and Redis for food-order assignment.
 It has idempotent orders, a signed payment webhook, queue-driven 30-second rider offers with capacity-safe row locks, SSE tracking with ETA, grounded support answers, delay reasons and rate limiting.
-All 23 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
+All 37 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
 
 ## Run
 ```
@@ -21,11 +21,11 @@ Health check: `GET /healthz` returns 200 when Postgres and Redis are reachable.
 `scripts/simulate.py` uses `POST /api/eval/actors` when `ENABLE_EVAL=true` (the docker-compose default) and falls back to `/api/auth/register` otherwise. It signs payment webhooks with `--webhook-secret`, `PAYMENT_WEBHOOK_SECRET`, or the compose default `dev-webhook-secret`. The test suite creates its own `tomato_test` database if missing; override with `TEST_DATABASE_URL` and `TEST_REDIS_URL` if needed.
 
 ## F14: race tests and simulator in one command
-With the API running at `$BASE`, run both the 100-rider/300-order race test and the simulator:
+With the API running at `$BASE`, run the dispatch race suite (`tests/test_dispatch_race.py`, including 100 riders / 300 orders with several concurrent workers) and the simulator:
 ```
 python scripts/verify.py --base-url http://localhost:8000
 ```
-Pass `--webhook-secret ...` if the API uses a non-default webhook secret.
+Pass `--webhook-secret ...` if the API uses a non-default webhook secret. The race inventory and the SQL predicate that stops each race are in [RACES.md](RACES.md).
 
 ## Tracking
 `GET /api/orders/:id/track` (SSE). Auth by header or `?token=`.
@@ -57,18 +57,18 @@ Order row lock, one pending offer per order (unique index), conditional capacity
 Run locally on 2026-12-26 against real PostgreSQL 17.9 and Redis 8.12.2:
 ```
 $ pytest -q
-23 passed in 46.44s
+37 passed in 75.68s (0:01:15)
 
 $ python scripts/verify.py --base-url http://127.0.0.1:8010 --webhook-secret sim-webhook-secret
 == race tests ==
-.                                                                        [100%]
-1 passed in 20.66s
+.....                                                                    [100%]
+5 passed in 42.17s
 == simulator ==
 actors: riders=15 restaurants=2 customers=5 capacity=2
 orders: created=60 paid=60 ready=60 accepted=60 delivered=60
 double_assignments=0
 capacity_violations=0 max_observed_load=2 final_mismatches=0
-http_errors=0 elapsed_s=26.0
+http_errors=0 elapsed_s=30.6
 RESULT: PASS
 ```
 
@@ -76,4 +76,4 @@ RESULT: PASS
 No refunds, menus, location history, road routing or batching. Item prices are client-supplied. No live HTTPS deployment yet: this environment has no hosting credentials or deploy tooling, so results above are from the local API with real Postgres and Redis.
 
 ## Docs
-[BLUEPRINT](BLUEPRINT.md) · [ARCHITECTURE](ARCHITECTURE.md) · [DECISIONS](DECISIONS.md) · [AGENTS](AGENTS.md)
+[BLUEPRINT](BLUEPRINT.md) · [ARCHITECTURE](ARCHITECTURE.md) · [DECISIONS](DECISIONS.md) · [RACES](RACES.md) · [AGENTS](AGENTS.md)

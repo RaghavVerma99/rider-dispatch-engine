@@ -2,6 +2,7 @@ import asyncio
 import json
 import uuid
 
+import httpx
 import pytest
 
 from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD
@@ -196,6 +197,53 @@ async def test_sse_eta_before_rider_and_cancel_closes(client, db, redis):
         assert event == "eta"
         assert eta["eta_minutes"] == 0.0
         assert await asyncio.wait_for(_drain(lines), timeout=4.0) is None
+
+
+@pytest.mark.asyncio
+async def test_sse_heartbeat_and_cleanup_on_disconnect(client, db, redis):
+    actors = await eval_actors(
+        client, riders=1, restaurants=1, customers=1, rider_capacity=1
+    )
+    restaurant = actors["restaurants"][0]
+    customer = actors["customers"][0]
+    r, _, _ = await place_order(client, customer["token"], restaurant["id"])
+    assert r.status_code == 201
+    order = r.json()
+    url = f"/api/orders/{order['id']}/track"
+    channel = f"order:{order['id']}"
+
+    async with httpx.AsyncClient(
+        base_url=str(client.base_url), timeout=25.0
+    ) as stream_client:
+        async with stream_client.stream(
+            "GET", url, headers=auth(customer["token"])
+        ) as resp:
+            assert resp.status_code == 200
+            lines = resp.aiter_lines()
+            event, snap = await _next_event(lines)
+            assert event == "snapshot"
+            assert snap["status"] == "PLACED"
+
+            # The generator is subscribed while it is serving.
+            subs = await redis.pubsub_numsub(channel)
+            assert subs and int(subs[0][1]) >= 1
+
+            # No events arrive, so the 15 s heartbeat keepalive is the next output.
+            async def next_keepalive():
+                while True:
+                    line = await anext(lines)
+                    if line.startswith(":"):
+                        return line
+
+            keepalive = await asyncio.wait_for(next_keepalive(), timeout=22.0)
+            assert "keepalive" in keepalive
+
+    # Closing the HTTP stream cancels the generator and unsubscribes in finally.
+    async def unsubscribed():
+        value = await redis.pubsub_numsub(channel)
+        return not value or int(value[0][1]) == 0
+
+    assert await wait_for(unsubscribed, timeout=5.0, interval=0.1)
 
 
 @pytest.mark.asyncio

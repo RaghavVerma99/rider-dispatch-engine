@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth.routes import router as auth_router
@@ -67,7 +66,7 @@ async def healthz():
         await check_redis()
     except Exception:
         logger.exception("health check failed")
-        return JSONResponse(status_code=503, content={"status": "unhealthy"})
+        return error_response(503, "SERVICE_UNAVAILABLE", "Service unavailable")
     return {"status": "ok", "db": "ok", "redis": "ok"}
 
 

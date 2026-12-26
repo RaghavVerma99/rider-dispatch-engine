@@ -1,3 +1,4 @@
+import asyncio
 import os
 import socket
 import subprocess
@@ -97,22 +98,48 @@ def base_url():
 
 @pytest_asyncio.fixture(autouse=True)
 async def clean_state(base_url):
+    # Clear queued work first so the background worker stops touching test rows.
+    redis = Redis.from_url(REDIS_URL, decode_responses=True)
+    await redis.flushdb()
+    await redis.aclose()
+
     conn = await asyncpg.connect(ASYNC_DB_URL)
     try:
         tables = await conn.fetch(
             "SELECT tablename FROM pg_tables WHERE schemaname='public'"
         )
         names = {r["tablename"] for r in tables}
-        for table in ["offers", "order_events", "orders", "idempotency_keys", "webhook_events", "riders"]:
-            if table in names:
-                await conn.execute(f"DELETE FROM {table}")
-        if "actors" in names:
-            await conn.execute("DELETE FROM actors WHERE role <> 'admin'")
+        core = {
+            "offers",
+            "order_events",
+            "orders",
+            "idempotency_keys",
+            "webhook_events",
+            "riders",
+        }
+        for attempt in range(30):
+            try:
+                if core <= names:
+                    await conn.execute(
+                        "TRUNCATE TABLE offers, order_events, orders, idempotency_keys, "
+                        "webhook_events, riders RESTART IDENTITY"
+                    )
+                else:
+                    for table in core:
+                        if table in names:
+                            await conn.execute(f"DELETE FROM {table}")
+                if "actors" in names:
+                    await conn.execute("DELETE FROM actors WHERE role <> 'admin'")
+                break
+            except (
+                asyncpg.exceptions.DeadlockDetectedError,
+                asyncpg.exceptions.ForeignKeyViolationError,
+            ):
+                if attempt == 29:
+                    raise
+                await asyncio.sleep(0.1)
     finally:
         await conn.close()
-    redis = Redis.from_url(REDIS_URL, decode_responses=True)
-    await redis.flushdb()
-    await redis.aclose()
     yield
 
 

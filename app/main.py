@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -9,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.auth.routes import router as auth_router
 from app.auth.service import seed_admin
 from app.db import SessionLocal, check_db, engine, init_schema
+from app.dispatch.service import run_sweeper, run_worker
 from app.errors import (
     AppError,
     app_error_handler,
@@ -19,7 +21,8 @@ from app.errors import (
 from app.eval.routes import router as eval_router
 from app.orders.routes import router as orders_router
 from app.payments.routes import router as payments_router
-from app.redis import check_redis, close_redis
+from app.redis import check_redis, close_redis, redis_client
+from app.riders.routes import router as riders_router
 
 logger = logging.getLogger("tomato")
 
@@ -29,9 +32,16 @@ async def lifespan(app: FastAPI):
     await init_schema()
     async with SessionLocal() as session:
         await seed_admin(session)
-    yield
-    await close_redis()
-    await engine.dispose()
+    worker_task = asyncio.create_task(run_worker(redis_client), name="dispatch-worker")
+    sweeper_task = asyncio.create_task(run_sweeper(redis_client), name="dispatch-sweeper")
+    try:
+        yield
+    finally:
+        for task in (worker_task, sweeper_task):
+            task.cancel()
+        await asyncio.gather(worker_task, sweeper_task, return_exceptions=True)
+        await close_redis()
+        await engine.dispose()
 
 
 app = FastAPI(title="Tomato Dispatch", version="0.1.0", lifespan=lifespan)
@@ -61,3 +71,4 @@ app.include_router(auth_router)
 app.include_router(eval_router)
 app.include_router(orders_router)
 app.include_router(payments_router)
+app.include_router(riders_router)

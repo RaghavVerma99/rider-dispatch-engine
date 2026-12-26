@@ -32,6 +32,9 @@ Frontend, real payments, menus and catalog, maps or road routing, push notificat
 | F13 | Eval hooks | Exact shapes, behind `ENABLE_EVAL` |
 | F14 | Race tests and simulator | Both run from one command |
 | F15 (bonus) | Rate limiting | 429 past the limit; simulator never hits it |
+| F16 (bonus) | Surge-aware dispatch: when waiting orders exceed free slots, serve oldest first and widen radius to 8 km | Test shows oldest order offered first; `GET /api/admin/surge` reports the state |
+| F17 | CI running tests on every push | Green run visible on GitHub |
+| F18 | Support uses real LLM tool calls on the live app and returns `tools_used` | Live answer lists the tools it called |
 
 ## 4. API contract
 
@@ -50,6 +53,7 @@ Auth is `Authorization: Bearer <jwt>` unless stated.
 | POST /api/riders/:id/offers/:offerId/accept | that rider | empty | 200 `{offer_id, order_id, status}` |
 | POST /api/payments/webhook | signature | see below | 200 |
 | POST /api/support/ask | customer | `{question, order_id?}` | `{answer, facts, delay_reason}` |
+| GET /api/admin/surge | admin | | `{waiting, free_slots, surge}` |
 | GET /api/admin/delays | admin | | `{delays:[{order_id, status, reason, minutes}]}` |
 | POST /api/eval/actors | public, env flag | see below | actors with tokens |
 | GET /healthz | public | | 200 |

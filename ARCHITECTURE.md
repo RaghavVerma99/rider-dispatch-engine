@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS offers (
   UNIQUE (order_id, rider_id, round));
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_offer ON offers(order_id) WHERE status='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS one_accepted_offer ON offers(order_id) WHERE status='accepted';
+CREATE INDEX IF NOT EXISTS orders_rider ON orders(rider_id) WHERE status IN ('READY','PICKED_UP');
 CREATE INDEX IF NOT EXISTS offers_rider ON offers(rider_id, status);
 CREATE INDEX IF NOT EXISTS offers_expiry ON offers(expires_at) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS orders_dispatch ON orders(next_dispatch_at) WHERE status='READY' AND rider_id IS NULL;
@@ -87,8 +88,11 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 3. Insert order, store the response on the key, commit.
 A parallel duplicate waits on the unique key until the first commits.
 
+### Mark ready
+The ACCEPTED to READY update also sets `ready_at = now()` and `next_dispatch_at = now()`, so the sweeper finds the order even if the `XADD` after commit is lost.
+
 ### Offer (worker)
-1. Read a job. `GEOSEARCH geo:riders FROMLONLAT <restaurant> BYRADIUS 5 km ASC COUNT 50`.
+1. Read a job. `GEOSEARCH geo:riders FROMLONLAT <restaurant> BYRADIUS 5 km ASC` (no small COUNT cap: the nearest 50 may all be full while farther riders are free).
 2. Drop riders with `last_seen` older than 60 s.
 3. Begin. `SELECT ... FROM orders WHERE id=:o FOR UPDATE`. Stop unless READY, unassigned, no pending offer.
 4. For each candidate not offered in this round:
@@ -106,7 +110,7 @@ A parallel duplicate waits on the unique key until the first commits.
 
 ### Sweeper (every 1 s)
 1. Each pending offer past `expires_at`, one transaction each: mark expired only if still pending, then `load = load - 1`.
-2. READY, unassigned, no pending offer, `next_dispatch_at <= now()`: push `next_dispatch_at` forward and `XADD`. This also recovers lost jobs.
+2. READY, unassigned, no pending offer, `next_dispatch_at <= now()`, oldest `ready_at` first: push `next_dispatch_at` forward and `XADD` with `MAXLEN ~ 10000`. This also recovers lost jobs.
 3. Remove riders silent over 60 s from `geo:riders`.
 
 ### Cancel
@@ -119,7 +123,7 @@ Conditional update PICKED_UP to DELIVERED by the assigned rider, then `load = lo
 `GEOADD`, `ZADD last_seen`, then publish to each active order of this rider. Cache the rider's active order ids in Redis, or query the indexed table; do not write positions to Postgres.
 
 ### Tracking (SSE)
-Authorize, subscribe to `order:{id}` first, then send a `snapshot` read from the database, so no event falls in the gap. Events: `snapshot`, `status`, `location`, `eta`. Heartbeat every 15 s. Close after DELIVERED or CANCELLED.
+Authorize, subscribe to `order:{id}` first, then send a `snapshot` read from the database, so no event falls in the gap. Events: `snapshot`, `status`, `location`, `eta`. Heartbeat every 15 s. Close after DELIVERED or CANCELLED. A stream must never hold a database connection while idle.
 
 ### Payment webhook
 1. Raw bytes. Parse `t` and `v1`. Constant-time compare (401). `abs(now - t) > 300` (400).
@@ -129,6 +133,9 @@ Authorize, subscribe to `order:{id}` first, then send a `snapshot` read from the
 
 ### Support
 Authenticate customer, resolve the order (given id, else latest open one), read facts through tools scoped to that customer, classify delay in code, ask the LLM only to phrase it, validate, fall back to a template.
+
+### Lenient input
+The order body is not confirmed by the brief. Require `restaurant_id` (also accept `restaurantId`) and at least one item. `delivery` is optional and defaults to the customer's stored location, else the restaurant's. Eval actors get the `near` location and no password, so creating hundreds does no hashing.
 
 ## 5. ETA
 `minutes = haversine_km * 1.3 / 20 * 60` (road factor and speed are assumptions, set by env).

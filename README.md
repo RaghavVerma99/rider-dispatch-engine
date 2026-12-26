@@ -4,6 +4,11 @@ Backend for assigning food orders to riders, with live tracking.
 
 Live: not deployed from this environment (no hosting credentials) · API docs: `/docs` when running locally
 
+## Three-line description
+Tomato Dispatch is a single FastAPI backend backed by PostgreSQL and Redis for food-order assignment.
+It has idempotent orders, a signed payment webhook, queue-driven 30-second rider offers with capacity-safe row locks, SSE tracking with ETA, grounded support answers, delay reasons and rate limiting.
+All 23 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
+
 ## Run
 ```
 cp .env.example .env

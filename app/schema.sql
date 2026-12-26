@@ -1,0 +1,1 @@
+-- Schema is applied at startup (idempotent). Populated in step 1.

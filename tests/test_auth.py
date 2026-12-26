@@ -1,10 +1,117 @@
+import asyncio
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
 
+from app.auth import service as auth_service
 from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD, JWT_SECRET
 from tests.helpers import auth, register
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+        self._mappings = self
+
+    def mappings(self):
+        return self._mappings
+
+    def first(self):
+        return self._row
+
+
+class _FakeLoginSession:
+    def __init__(self, row):
+        self._row = row
+
+    async def execute(self, *args, **kwargs):
+        return _FakeResult(self._row)
+
+
+class _FakeBegin:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeRegisterSession:
+    def begin(self):
+        return _FakeBegin()
+
+    async def execute(self, *args, **kwargs):
+        return _FakeResult(None)
+
+
+async def _ticks_during(coro, interval=0.02):
+    ticks = 0
+    stop = False
+
+    async def ticker():
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(interval)
+
+    task = asyncio.create_task(ticker())
+    try:
+        await asyncio.sleep(0)
+        result = await coro
+    finally:
+        stop = True
+        await task
+    return result, ticks
+
+
+@pytest.mark.asyncio
+async def test_password_hashing_does_not_block_event_loop(monkeypatch):
+    def slow_verify(password_hash, password):
+        time.sleep(0.3)
+        return True
+
+    def slow_hash(password):
+        time.sleep(0.3)
+        return "$argon2id$fake"
+
+    monkeypatch.setattr(auth_service, "verify_password", slow_verify)
+    monkeypatch.setattr(auth_service, "hash_password", slow_hash)
+    actor_id = uuid.uuid4()
+
+    started = time.perf_counter()
+    login, login_ticks = await _ticks_during(
+        auth_service.login_actor(
+            _FakeLoginSession(
+                {"id": actor_id, "role": "customer", "password_hash": "$argon2id$real"}
+            ),
+            email="slow@test.local",
+            password="password123",
+        )
+    )
+    login_elapsed = time.perf_counter() - started
+    assert login["id"] == str(actor_id)
+    assert login_elapsed >= 0.25
+    assert login_ticks >= 5
+
+    started = time.perf_counter()
+    registered, register_ticks = await _ticks_during(
+        auth_service.register_actor(
+            _FakeRegisterSession(),
+            email="slow-register@test.local",
+            password="password123",
+            role="customer",
+            lat=None,
+            lng=None,
+            capacity=None,
+        )
+    )
+    register_elapsed = time.perf_counter() - started
+    assert registered["id"]
+    assert register_elapsed >= 0.25
+    assert register_ticks >= 5
 
 
 def _assert_error_shape(body, code):

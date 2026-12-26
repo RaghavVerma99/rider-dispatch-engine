@@ -1,11 +1,10 @@
 import uuid
 
 from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import Actor, get_actor_header_or_query
-from app.db import get_session
-from app.redis import redis_client
+from app.db import SessionLocal
+from app.redis import pubsub_redis_client
 from app.tracking.service import authorize_tracking, stream_response
 
 router = APIRouter(prefix="/api/orders", tags=["tracking"])
@@ -15,7 +14,9 @@ router = APIRouter(prefix="/api/orders", tags=["tracking"])
 async def track_order(
     order_id: uuid.UUID,
     actor: Actor = Depends(get_actor_header_or_query),
-    session: AsyncSession = Depends(get_session),
 ):
-    await authorize_tracking(session, order_id=order_id, actor=actor)
-    return stream_response(order_id, redis_client)
+    # Close the authorization session before streaming; a yield dependency
+    # would keep a pool connection checked out for the lifetime of the stream.
+    async with SessionLocal() as session:
+        await authorize_tracking(session, order_id=order_id, actor=actor)
+    return stream_response(order_id, pubsub_redis_client)

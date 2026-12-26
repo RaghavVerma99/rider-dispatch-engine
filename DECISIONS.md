@@ -46,3 +46,6 @@ Reason: no menu service in scope. Cost: not safe for real money. Listed as a kno
 
 ## D15. Redis fixed-window rate limit on login and support
 Reason: bonus feature, cheap atomic INCR counter with TTL; key per route and actor per minute. Cost: fixed window allows a burst at the boundary; only login and support are limited.
+
+## D16. Separate Redis pool for SSE and thread-offloaded Argon2
+Reason: each SSE stream holds one Redis pubsub connection, so 100 streams exhausted the shared pool and starved health checks and workers; each stream also held a DB checkout via the route dependency. Pubsub now uses its own pool (`REDIS_PUBSUB_MAX_CONNECTIONS`, default 200) and the tracking route closes its DB session before streaming. Argon2 hash/verify is CPU-heavy and moved to `asyncio.to_thread`. Cost: one extra Redis pool and threadpool hops; DB pool default stayed 5+10 after 50+50 measured no faster.

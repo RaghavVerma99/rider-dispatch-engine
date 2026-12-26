@@ -29,6 +29,7 @@ import random
 import sys
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 
 import httpx
@@ -174,13 +175,20 @@ async def run_simulator(args: argparse.Namespace) -> int:
     )
     stats = Stats()
     errors = stats.errors
+    status_counts: Counter[int] = Counter()
     limits = httpx.Limits(max_connections=500, max_keepalive_connections=250)
     timeout = httpx.Timeout(15.0, connect=5.0)
     started = time.monotonic()
     order_duration = max(0.0, float(args.duration))
 
+    async def count_status(response: httpx.Response) -> None:
+        status_counts[response.status_code] += 1
+
     async with httpx.AsyncClient(
-        base_url=args.base_url.rstrip("/"), timeout=timeout, limits=limits
+        base_url=args.base_url.rstrip("/"),
+        timeout=timeout,
+        limits=limits,
+        event_hooks={"response": [count_status]},
     ) as client:
         health = await client.get("/healthz")
         if health.status_code != 200:
@@ -206,6 +214,7 @@ async def run_simulator(args: argparse.Namespace) -> int:
         active_by_rider = {r["id"]: 0 for r in riders}
         peak_by_rider = {r["id"]: 0 for r in riders}
         orders: dict[str, OrderInfo] = {}
+        offered_order_ids: set[str] = set()
         created_order_ids: list[str] = []
         active_deliveries: set[asyncio.Task] = set()
         stop = asyncio.Event()
@@ -316,6 +325,7 @@ async def run_simulator(args: argparse.Namespace) -> int:
                     for offer in offers:
                         offer_id = offer["offer_id"]
                         order_id = offer["order_id"]
+                        offered_order_ids.add(order_id)
                         if offer_id in seen_offers:
                             continue
                         seen_offers.add(offer_id)
@@ -511,7 +521,11 @@ async def run_simulator(args: argparse.Namespace) -> int:
         1 for info in orders.values() if len(info.accepted_riders) > 1
     )
     max_rider_load = max(peak_by_rider.values()) if peak_by_rider else 0
+    orders_never_offered = len(set(orders) - offered_order_ids)
+    p50_accept_ms = percentile(stats.accept_latencies_ms, 50.0)
     p95_accept_ms = percentile(stats.accept_latencies_ms, 95.0)
+    http_5xx = sum(v for k, v in status_counts.items() if 500 <= k < 600)
+    http_429 = status_counts.get(429, 0)
 
     print(
         f"actors: riders={args.riders} restaurants={args.restaurants} "
@@ -526,13 +540,15 @@ async def run_simulator(args: argparse.Namespace) -> int:
     )
     print(f"orders_delivered={stats.delivered}")
     print(f"offers_expired={stats.offers_expired}")
+    print(f"orders_never_offered={orders_never_offered}")
     print(f"double_assignments={double_assignments}")
     print(f"max_rider_load={max_rider_load}")
+    print(f"p50_accept_latency_ms={p50_accept_ms:.1f}")
     print(f"p95_accept_latency_ms={p95_accept_ms:.1f}")
     print(
         f"capacity_violations={stats.capacity_violations} "
         f"final_mismatches={final_mismatches} http_errors={len(errors)} "
-        f"elapsed_s={elapsed:.1f}"
+        f"http_5xx={http_5xx} http_429={http_429} elapsed_s={elapsed:.1f}"
     )
     if errors:
         for line in errors[:10]:

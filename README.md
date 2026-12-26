@@ -7,7 +7,7 @@ Live: not deployed from this environment (no hosting credentials) · API docs: `
 ## Three-line description
 Tomato Dispatch is a single FastAPI backend backed by PostgreSQL and Redis for food-order assignment.
 It has idempotent orders, a signed payment webhook, queue-driven 30-second rider offers with capacity-safe row locks, SSE tracking with ETA, grounded support answers, delay reasons and rate limiting.
-All 37 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
+All 39 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
 
 ## Run
 ```
@@ -57,20 +57,23 @@ Order row lock, one pending offer per order (unique index), conditional capacity
 Run locally on 2026-12-26 against real PostgreSQL 17.9 and Redis 8.12.2 (no live HTTPS URL is deployed from this environment):
 ```
 $ pytest -q
-37 passed in 75.68s (0:01:15)
+39 passed, 1 warning in 83.58s (0:01:23)
 
 $ python scripts/simulate.py --base-url http://127.0.0.1:8010 --webhook-secret sim-webhook-secret
 actors: riders=100 restaurants=2 customers=5 capacity=2
 orders: created=300 paid=300 ready=300 accepted=300
-offers: ignored=79 expired=79
+offers: ignored=88 expired=88
 orders_delivered=300
-offers_expired=79
+offers_expired=88
+orders_never_offered=0
 double_assignments=0
 max_rider_load=2
-p95_accept_latency_ms=3295.5
-capacity_violations=0 final_mismatches=0 http_errors=0 elapsed_s=190.6
+p50_accept_latency_ms=1074.2
+p95_accept_latency_ms=4565.9
+capacity_violations=0 final_mismatches=0 http_errors=0 http_5xx=0 http_429=0 elapsed_s=192.2
 RESULT: PASS
 ```
+Edge probes passed: forged/stale/replayed webhooks, illegal transitions, cross-owner order/offer access, 20 parallel creates with one idempotency key, 31 s expired accept, 60 s silent rider, SSE location/ETA events, and support answers matching the database with no LLM key. 100 concurrent SSE streams kept `/healthz` at 200 (about 10-38 ms).
 
 ## Known limits
 No refunds, menus, location history, road routing or batching. Item prices are client-supplied. No live HTTPS deployment yet: this environment has no hosting credentials or deploy tooling, so results above are from the local API with real Postgres and Redis.

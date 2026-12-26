@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from sqlalchemy import text
@@ -15,7 +16,7 @@ async def create_eval_actors(
     near: dict,
     rider_capacity: int,
 ) -> dict:
-    password_hash = hash_password("eval-password-not-used")
+    password_hash = await asyncio.to_thread(hash_password, "eval-password-not-used")
     lat = near["lat"]
     lng = near["lng"]
     result = {"riders": [], "restaurants": [], "customers": []}

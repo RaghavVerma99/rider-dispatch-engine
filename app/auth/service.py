@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -68,7 +69,8 @@ async def register_actor(
 ) -> dict:
     email = email.strip().lower()
     actor_id = uuid.uuid4()
-    password_hash = hash_password(password)
+    # Argon2 is CPU-heavy; keep it off the event loop.
+    password_hash = await asyncio.to_thread(hash_password, password)
     rider_capacity = capacity if capacity is not None else 1
     try:
         async with session.begin():
@@ -106,7 +108,9 @@ async def login_actor(session: AsyncSession, *, email: str, password: str) -> di
             {"email": email},
         )
     ).mappings().first()
-    if row is None or not verify_password(row["password_hash"], password):
+    if row is None or not await asyncio.to_thread(
+        verify_password, row["password_hash"], password
+    ):
         raise AppError(401, "UNAUTHENTICATED", "Invalid email or password")
     return {"id": str(row["id"]), "token": create_token(row["id"], row["role"])}
 
@@ -115,7 +119,7 @@ async def seed_admin(session: AsyncSession) -> None:
     if not settings.admin_email or not settings.admin_password:
         return
     email = settings.admin_email.strip().lower()
-    password_hash = hash_password(settings.admin_password)
+    password_hash = await asyncio.to_thread(hash_password, settings.admin_password)
     async with session.begin():
         await session.execute(
             text(

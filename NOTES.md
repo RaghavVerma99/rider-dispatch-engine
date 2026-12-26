@@ -7,3 +7,5 @@ Bug log: symptom, cause, fix.
 - Accept returned 500 "transaction is already begun": the ownership lookup SELECT ran before `session.begin()`; moved it inside the transaction before locking the order row.
 - Dispatch candidate capacity query failed binding `ANY(CAST(:ids AS uuid[]))` with a string: switched to SQLAlchemy expanding `IN :ids` with UUID objects.
 - Fresh Docker-style Postgres failed tests because conftest assumed a pre-existing passwordless `tomato_test`; conftest now defaults to compose credentials and auto-creates the test database from `TEST_DATABASE_URL`.
+- 100 concurrent SSE streams made `/healthz` return 503/Redis `MaxConnectionsError` and one stream fail: each stream held a DB session checkout for its lifetime and one pubsub connection from the shared 100-connection Redis pool; closed the DB session before streaming and moved pubsub streams to a separate 200-connection pool.
+- Login/register froze the event loop for about 100 ms per Argon2 hash/verify: Argon2 ran synchronously in an async request; moved hash and verify calls to `asyncio.to_thread`.

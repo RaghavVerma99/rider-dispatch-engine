@@ -8,7 +8,11 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/tomato"
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     redis_url: str = "redis://localhost:6379/0"
+    redis_max_connections: int = 100
+    redis_pubsub_max_connections: int = 200
     jwt_secret: str = "dev-jwt-secret-change-me"
     jwt_ttl_seconds: int = 86400
     payment_webhook_secret: str = ""

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import uuid
 
 import httpx
@@ -244,6 +245,82 @@ async def test_sse_heartbeat_and_cleanup_on_disconnect(client, db, redis):
         return not value or int(value[0][1]) == 0
 
     assert await wait_for(unsubscribed, timeout=5.0, interval=0.1)
+
+
+@pytest.mark.asyncio
+async def test_sse_100_concurrent_streams_do_not_exhaust_api(client, db, redis):
+    actors = await eval_actors(
+        client, riders=0, restaurants=1, customers=1, rider_capacity=1
+    )
+    restaurant = actors["restaurants"][0]
+    customer = actors["customers"][0]
+    r, _, _ = await place_order(client, customer["token"], restaurant["id"])
+    assert r.status_code == 201
+    order = r.json()
+    url = f"/api/orders/{order['id']}/track"
+    headers = auth(customer["token"])
+
+    release = asyncio.Event()
+    snapshots: list[tuple[int, str, dict]] = []
+    failures: list[tuple[int, str]] = []
+
+    async def stream_one(index: int):
+        try:
+            async with httpx.AsyncClient(
+                base_url=str(client.base_url), timeout=15.0
+            ) as stream_client:
+                async with stream_client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code != 200:
+                        failures.append((index, f"status {resp.status_code}"))
+                        return
+                    # Keep the iterator (and therefore the HTTP stream) alive
+                    # while the other streams open.
+                    lines = resp.aiter_lines()
+                    event, payload = await _next_event(lines, timeout=8.0)
+                    if event != "snapshot":
+                        failures.append((index, f"first event {event}"))
+                        return
+                    snapshots.append((index, event, payload))
+                    await release.wait()
+        except Exception as exc:  # noqa: BLE001
+            failures.append((index, f"{type(exc).__name__}: {exc}"))
+
+    tasks = [asyncio.create_task(stream_one(i)) for i in range(100)]
+    try:
+        async def all_open():
+            return len(snapshots) + len(failures) >= 100
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not await all_open():
+            await asyncio.sleep(0.1)
+        assert len(snapshots) == 100, (
+            f"only {len(snapshots)}/100 streams delivered snapshot; "
+            f"failures={failures[:5]}"
+        )
+        channel = f"order:{order['id']}"
+        subscribers = await redis.pubsub_numsub(channel)
+        assert subscribers and int(subscribers[0][1]) == 100, subscribers
+
+        # While 100 streams are open, ordinary API requests must still respond.
+        async with httpx.AsyncClient(base_url=str(client.base_url), timeout=5.0) as probe:
+            started = time.perf_counter()
+            health = await probe.get("/healthz")
+            health_elapsed = time.perf_counter() - started
+            assert health.status_code == 200, health.text
+            assert health_elapsed < 2.0, f"/healthz took {health_elapsed:.2f}s"
+
+            started = time.perf_counter()
+            get_order = await probe.get(
+                f"/api/orders/{order['id']}", headers=headers
+            )
+            order_elapsed = time.perf_counter() - started
+            assert get_order.status_code == 200, get_order.text
+            assert order_elapsed < 2.0, f"GET order took {order_elapsed:.2f}s"
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert not failures, failures[:5]
 
 
 @pytest.mark.asyncio

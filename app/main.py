@@ -19,11 +19,15 @@ from app.errors import (
     validation_error_handler,
 )
 from app.eval.routes import router as eval_router
+from app.logging_filters import install_log_redaction
 from app.orders.routes import router as orders_router
 from app.payments.routes import router as payments_router
 from app.redis import check_redis, close_redis, redis_client
 from app.riders.routes import router as riders_router
+from app.support.routes import router as support_router
+from app.tracking.routes import router as tracking_router
 
+install_log_redaction()
 logger = logging.getLogger("tomato")
 
 
@@ -72,3 +76,5 @@ app.include_router(eval_router)
 app.include_router(orders_router)
 app.include_router(payments_router)
 app.include_router(riders_router)
+app.include_router(tracking_router)
+app.include_router(support_router)

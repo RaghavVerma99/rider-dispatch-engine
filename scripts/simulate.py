@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""HTTP-only load simulator for Tomato Dispatch.
+"""HTTP-only dispatch load simulator for Tomato Dispatch.
 
-Creates actors, places and pays orders, runs restaurants, riders ping and accept
-offers, picks up and delivers orders. Then it verifies over the public API that
-no order got two riders and no rider exceeded its capacity.
+Default scenario:
+- 100 riders created through the eval hook (fallback to /api/auth/register)
+- every rider pings location every 5 seconds
+- 300 orders are paced evenly over 2 minutes
+- payments are signed webhooks
+- a share of offers is intentionally ignored by riders to force 30 s expiries
+- accepted orders are picked up and delivered
+- each delivered order is checked back through GET /api/orders/:id
+
+Metrics printed:
+- orders delivered
+- offers expired
+- double assignments
+- max rider load
+- p95 accept latency (milliseconds)
 """
 
 import argparse
@@ -11,6 +23,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import sys
@@ -21,6 +34,7 @@ from dataclasses import dataclass, field
 import httpx
 
 NEAR = {"lat": 28.47, "lng": 77.50}
+ALLOWED_STATUSES = {"DELIVERED"}
 
 
 def auth(token: str) -> dict[str, str]:
@@ -32,6 +46,26 @@ def sign_webhook(raw: bytes, secret: str, timestamp: int) -> str:
         secret.encode(), f"{timestamp}.".encode() + raw, hashlib.sha256
     ).hexdigest()
     return f"t={timestamp},v1={digest}"
+
+
+def should_ignore(offer_id: str, share: float) -> bool:
+    """Deterministically ignore the configured share of offers."""
+    if share <= 0:
+        return False
+    if share >= 1:
+        return True
+    bucket = int.from_bytes(
+        hashlib.sha256(offer_id.encode("utf-8")).digest()[:4], "big"
+    ) / float(1 << 32)
+    return bucket < share
+
+
+def percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(pct / 100.0 * len(ordered)) - 1))
+    return ordered[index]
 
 
 async def register_actor(
@@ -113,10 +147,8 @@ async def seed_actors(
 class OrderInfo:
     order_id: str
     customer_token: str
-    restaurant_token: str
     total: int
     accepted_riders: set[str] = field(default_factory=set)
-    final_rider_id: str | None = None
 
 
 @dataclass
@@ -126,8 +158,11 @@ class Stats:
     ready: int = 0
     accepted: int = 0
     delivered: int = 0
-    double_assignments: int = 0
+    offers_expired: int = 0
+    ignored_offers: int = 0
+    leftover_ignored_offers: int = 0
     capacity_violations: int = 0
+    accept_latencies_ms: list[float] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -139,9 +174,10 @@ async def run_simulator(args: argparse.Namespace) -> int:
     )
     stats = Stats()
     errors = stats.errors
-    limits = httpx.Limits(max_connections=300, max_keepalive_connections=150)
+    limits = httpx.Limits(max_connections=500, max_keepalive_connections=250)
     timeout = httpx.Timeout(15.0, connect=5.0)
     started = time.monotonic()
+    order_duration = max(0.0, float(args.duration))
 
     async with httpx.AsyncClient(
         base_url=args.base_url.rstrip("/"), timeout=timeout, limits=limits
@@ -170,15 +206,25 @@ async def run_simulator(args: argparse.Namespace) -> int:
         active_by_rider = {r["id"]: 0 for r in riders}
         peak_by_rider = {r["id"]: 0 for r in riders}
         orders: dict[str, OrderInfo] = {}
-        accepted_offers: set[str] = set()
-        seen_offers: set[str] = set()
         created_order_ids: list[str] = []
         active_deliveries: set[asyncio.Task] = set()
         stop = asyncio.Event()
 
-        async def deliver_order(rider: dict, order_id: str, offer_id: str):
+        def note_peak(rider_id: str, load: int) -> None:
+            if load > peak_by_rider[rider_id]:
+                peak_by_rider[rider_id] = load
+                if load > capacity_by_rider[rider_id]:
+                    stats.capacity_violations += 1
+                    errors.append(
+                        f"capacity exceeded by rider {rider_id}: "
+                        f"{load} > {capacity_by_rider[rider_id]}"
+                    )
+
+        async def deliver_order(rider: dict, order_id: str):
+            rider_id = rider["id"]
+            released = False
             try:
-                await asyncio.sleep(random.uniform(0.3, 1.5))
+                await asyncio.sleep(args.pickup_delay)
                 r = await client.post(
                     f"/api/orders/{order_id}/status",
                     json={"status": "PICKED_UP"},
@@ -189,115 +235,147 @@ async def run_simulator(args: argparse.Namespace) -> int:
                         f"pickup {order_id} failed: {r.status_code} {r.text[:200]}"
                     )
                     return
-                await asyncio.sleep(random.uniform(0.2, 0.8))
+                await asyncio.sleep(args.delivery_delay)
+                # The server releases the slot before it sends the DELIVERED
+                # response. Drop the local active count before the request so
+                # a concurrent offers poll cannot briefly count both the fresh
+                # offer and the already-delivered order.
+                active_by_rider[rider_id] = max(0, active_by_rider[rider_id] - 1)
+                released = True
                 r = await client.post(
                     f"/api/orders/{order_id}/status",
                     json={"status": "DELIVERED"},
                     headers=auth(rider["token"]),
                 )
                 if r.status_code != 200:
+                    active_by_rider[rider_id] += 1
+                    released = False
                     errors.append(
                         f"deliver {order_id} failed: {r.status_code} {r.text[:200]}"
                     )
                     return
-                active_by_rider[rider["id"]] = max(
-                    0, active_by_rider[rider["id"]] - 1
-                )
                 stats.delivered += 1
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
+                if released:
+                    active_by_rider[rider_id] += 1
                 errors.append(f"delivery task {order_id}: {exc!r}")
 
-        async def rider_loop(rider: dict):
-            last_ping = 0.0
-            while not stop.is_set():
-                try:
-                    now = time.monotonic()
-                    if now - last_ping >= args.ping_interval:
-                        lat = NEAR["lat"] + random.uniform(-0.02, 0.02)
-                        lng = NEAR["lng"] + random.uniform(-0.02, 0.02)
-                        r = await client.post(
-                            f"/api/riders/{rider['id']}/location",
-                            json={"lat": lat, "lng": lng},
-                            headers=auth(rider["token"]),
+        async def ping_loop(rider: dict):
+            try:
+                while not stop.is_set():
+                    lat = NEAR["lat"] + random.uniform(-0.02, 0.02)
+                    lng = NEAR["lng"] + random.uniform(-0.02, 0.02)
+                    r = await client.post(
+                        f"/api/riders/{rider['id']}/location",
+                        json={"lat": lat, "lng": lng},
+                        headers=auth(rider["token"]),
+                    )
+                    if r.status_code != 204:
+                        errors.append(
+                            f"ping {rider['id']}: {r.status_code} {r.text[:200]}"
                         )
-                        if r.status_code != 204:
-                            errors.append(
-                                f"ping {rider['id']}: {r.status_code} {r.text[:200]}"
-                            )
-                        last_ping = now
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=args.ping_interval)
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"ping loop {rider['id']}: {exc!r}")
 
+        async def rider_loop(rider: dict):
+            rider_id = rider["id"]
+            seen_offers: set[str] = set()
+            ignored_offers: set[str] = set()
+            try:
+                while not stop.is_set():
                     r = await client.get(
-                        f"/api/riders/{rider['id']}/offers",
+                        f"/api/riders/{rider_id}/offers",
                         headers=auth(rider["token"]),
                     )
                     if r.status_code != 200:
                         errors.append(
-                            f"offers {rider['id']}: {r.status_code} {r.text[:200]}"
+                            f"offers {rider_id}: {r.status_code} {r.text[:200]}"
                         )
-                    else:
-                        for offer in r.json().get("offers", []):
-                            offer_id = offer["offer_id"]
-                            order_id = offer["order_id"]
-                            if offer_id in seen_offers:
-                                continue
-                            a = await client.post(
-                                f"/api/riders/{rider['id']}/offers/{offer_id}/accept",
-                                headers=auth(rider["token"]),
-                            )
-                            if a.status_code == 409:
-                                seen_offers.add(offer_id)
-                                continue
-                            if a.status_code != 200:
-                                errors.append(
-                                    f"accept {offer_id}: {a.status_code} {a.text[:200]}"
-                                )
-                                seen_offers.add(offer_id)
-                                continue
-                            seen_offers.add(offer_id)
-                            if offer_id in accepted_offers:
-                                continue
-                            accepted_offers.add(offer_id)
-                            if a.json().get("status") != "accepted":
-                                errors.append(f"accept {offer_id}: unexpected body {a.text}")
-                                continue
-                            stats.accepted += 1
-                            active_by_rider[rider["id"]] += 1
-                            peak = active_by_rider[rider["id"]]
-                            peak_by_rider[rider["id"]] = max(
-                                peak_by_rider[rider["id"]], peak
-                            )
-                            if peak > capacity_by_rider[rider["id"]]:
-                                stats.capacity_violations += 1
-                                errors.append(
-                                    f"capacity exceeded by rider {rider['id']}: "
-                                    f"{peak} > {capacity_by_rider[rider['id']]}"
-                                )
-                            info = orders.get(order_id)
-                            if info is None:
-                                errors.append(f"accepted unknown order {order_id}")
+                        await asyncio.sleep(args.poll_interval)
+                        continue
+                    offers = r.json().get("offers", [])
+                    current_ids = {offer["offer_id"] for offer in offers}
+
+                    # An ignored offer disappears from the pending list when it expires.
+                    for offer_id in list(ignored_offers):
+                        if offer_id not in current_ids:
+                            ignored_offers.remove(offer_id)
+                            stats.offers_expired += 1
+
+                    # Pending offers plus accepted active orders equals the rider load.
+                    note_peak(rider_id, len(offers) + active_by_rider[rider_id])
+
+                    for offer in offers:
+                        offer_id = offer["offer_id"]
+                        order_id = offer["order_id"]
+                        if offer_id in seen_offers:
+                            continue
+                        seen_offers.add(offer_id)
+                        if should_ignore(offer_id, args.ignore_share):
+                            ignored_offers.add(offer_id)
+                            stats.ignored_offers += 1
+                            continue
+
+                        started_accept = time.perf_counter()
+                        a = await client.post(
+                            f"/api/riders/{rider_id}/offers/{offer_id}/accept",
+                            headers=auth(rider["token"]),
+                        )
+                        accept_ms = (time.perf_counter() - started_accept) * 1000.0
+                        if a.status_code == 409:
+                            try:
+                                code = a.json()["error"]["code"]
+                            except Exception:  # noqa: BLE001
+                                code = ""
+                            if code == "OFFER_EXPIRED":
+                                stats.offers_expired += 1
                             else:
-                                info.accepted_riders.add(rider["id"])
-                                if len(info.accepted_riders) > 1:
-                                    stats.double_assignments += 1
-                                    errors.append(
-                                        f"order {order_id} accepted by "
-                                        f"{sorted(info.accepted_riders)}"
-                                    )
-                            task = asyncio.create_task(
-                                deliver_order(rider, order_id, offer_id)
+                                errors.append(
+                                    f"accept {offer_id}: 409 {a.text[:200]}"
+                                )
+                            continue
+                        if a.status_code != 200:
+                            errors.append(
+                                f"accept {offer_id}: {a.status_code} {a.text[:200]}"
                             )
-                            active_deliveries.add(task)
-                            task.add_done_callback(active_deliveries.discard)
+                            continue
+                        if a.json().get("status") != "accepted":
+                            errors.append(
+                                f"accept {offer_id}: unexpected body {a.text[:200]}"
+                            )
+                            continue
+
+                        stats.accept_latencies_ms.append(accept_ms)
+                        stats.accepted += 1
+                        active_by_rider[rider_id] += 1
+                        info = orders.get(order_id)
+                        if info is None:
+                            errors.append(f"accepted unknown order {order_id}")
+                        else:
+                            info.accepted_riders.add(rider_id)
+                        task = asyncio.create_task(deliver_order(rider, order_id))
+                        active_deliveries.add(task)
+                        task.add_done_callback(active_deliveries.discard)
                     await asyncio.sleep(args.poll_interval)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"rider loop {rider['id']}: {exc!r}")
-                    await asyncio.sleep(0.5)
+                stats.leftover_ignored_offers += len(ignored_offers)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"rider loop {rider_id}: {exc!r}")
 
         async def place_order(index: int):
-            # Pace order creation to the configured rate.
-            target = started + index / args.order_rate
+            if args.orders > 1 and order_duration > 0:
+                target = started + index * (order_duration / args.orders)
+            else:
+                target = started
             delay = target - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -334,13 +412,11 @@ async def run_simulator(args: argparse.Namespace) -> int:
                 order = r.json()
                 stats.created += 1
                 created_order_ids.append(order["id"])
-                info = OrderInfo(
+                orders[order["id"]] = OrderInfo(
                     order_id=order["id"],
                     customer_token=customer["token"],
-                    restaurant_token=restaurant["token"],
                     total=order["total"],
                 )
-                orders[order["id"]] = info
 
                 raw = json.dumps(
                     {
@@ -377,9 +453,12 @@ async def run_simulator(args: argparse.Namespace) -> int:
                         )
                         return
                 stats.ready += 1
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"order task {index}: {exc!r}")
 
+        ping_tasks = [asyncio.create_task(ping_loop(r)) for r in riders]
         rider_tasks = [asyncio.create_task(rider_loop(r)) for r in riders]
         order_tasks = [asyncio.create_task(place_order(i)) for i in range(args.orders)]
         await asyncio.gather(*order_tasks)
@@ -390,11 +469,11 @@ async def run_simulator(args: argparse.Namespace) -> int:
                 break
             await asyncio.sleep(0.1)
         stop.set()
-        await asyncio.gather(*rider_tasks, return_exceptions=True)
+        await asyncio.gather(*rider_tasks, *ping_tasks, return_exceptions=True)
         if active_deliveries:
             await asyncio.gather(*list(active_deliveries), return_exceptions=True)
 
-        # Final API-side check: each delivered order has the rider that accepted it.
+        # Final API-side check: each order must be delivered by the rider that accepted it.
         final_mismatches = 0
         for order_id in created_order_ids:
             info = orders[order_id]
@@ -406,7 +485,7 @@ async def run_simulator(args: argparse.Namespace) -> int:
                 final_mismatches += 1
                 continue
             order = r.json()
-            if order["status"] != "DELIVERED":
+            if order["status"] not in ALLOWED_STATUSES:
                 final_mismatches += 1
                 errors.append(
                     f"order {order_id} ended in {order['status']}, expected DELIVERED"
@@ -418,33 +497,50 @@ async def run_simulator(args: argparse.Namespace) -> int:
                     errors.append(
                         f"order {order_id} rider {order['rider_id']} != accepted {accepted_rider}"
                     )
-            elif not info.accepted_riders:
+            elif len(info.accepted_riders) == 0:
                 final_mismatches += 1
                 errors.append(f"order {order_id} was never accepted")
 
+    # Ignored offers still open on a rider when polling stops must have expired
+    # for their orders to be delivered by another rider.
+    if stats.delivered == args.orders and final_mismatches == 0:
+        stats.offers_expired += stats.leftover_ignored_offers
+
     elapsed = time.monotonic() - started
-    max_peak = max(peak_by_rider.values()) if peak_by_rider else 0
+    double_assignments = sum(
+        1 for info in orders.values() if len(info.accepted_riders) > 1
+    )
+    max_rider_load = max(peak_by_rider.values()) if peak_by_rider else 0
+    p95_accept_ms = percentile(stats.accept_latencies_ms, 95.0)
+
     print(
         f"actors: riders={args.riders} restaurants={args.restaurants} "
         f"customers={args.customers} capacity={args.capacity}"
     )
     print(
         f"orders: created={stats.created} paid={stats.paid} ready={stats.ready} "
-        f"accepted={stats.accepted} delivered={stats.delivered}"
+        f"accepted={stats.accepted}"
     )
-    print(f"double_assignments={stats.double_assignments}")
+    print(
+        f"offers: ignored={stats.ignored_offers} expired={stats.offers_expired}"
+    )
+    print(f"orders_delivered={stats.delivered}")
+    print(f"offers_expired={stats.offers_expired}")
+    print(f"double_assignments={double_assignments}")
+    print(f"max_rider_load={max_rider_load}")
+    print(f"p95_accept_latency_ms={p95_accept_ms:.1f}")
     print(
         f"capacity_violations={stats.capacity_violations} "
-        f"max_observed_load={max_peak} final_mismatches={final_mismatches}"
+        f"final_mismatches={final_mismatches} http_errors={len(errors)} "
+        f"elapsed_s={elapsed:.1f}"
     )
-    print(f"http_errors={len(errors)} elapsed_s={elapsed:.1f}")
     if errors:
         for line in errors[:10]:
             print(f"error: {line}")
     ok = (
         stats.created == args.orders
         and stats.delivered == args.orders
-        and stats.double_assignments == 0
+        and double_assignments == 0
         and stats.capacity_violations == 0
         and final_mismatches == 0
         and not errors
@@ -459,17 +555,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--base-url",
         default=os.environ.get("BASE_URL", "http://localhost:8000"),
     )
-    parser.add_argument("--riders", type=int, default=15)
+    parser.add_argument("--riders", type=int, default=100)
     parser.add_argument("--restaurants", type=int, default=2)
     parser.add_argument("--customers", type=int, default=5)
-    parser.add_argument("--orders", type=int, default=60)
+    parser.add_argument("--orders", type=int, default=300)
     parser.add_argument("--capacity", type=int, default=2)
-    parser.add_argument("--order-rate", type=float, default=2.5)
-    parser.add_argument("--ping-interval", type=float, default=3.0)
-    parser.add_argument("--poll-interval", type=float, default=0.25)
-    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=120.0,
+        help="Seconds over which the orders are paced (default: 120)",
+    )
+    parser.add_argument("--ping-interval", type=float, default=5.0)
+    parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument(
+        "--ignore-share",
+        type=float,
+        default=0.2,
+        help="Fraction of offers a rider ignores to force offer expiry (default: 0.2)",
+    )
+    parser.add_argument("--pickup-delay", type=float, default=0.3)
+    parser.add_argument("--delivery-delay", type=float, default=0.3)
+    parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--webhook-secret", default="")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 0.0 <= args.ignore_share < 1.0:
+        parser.error("--ignore-share must be in [0, 1)")
+    return args
 
 
 def main() -> None:

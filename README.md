@@ -54,21 +54,21 @@ Order row lock, one pending offer per order (unique index), conditional capacity
 - A repeated webhook event id returns 200 and changes nothing.
 
 ## Test results
-Run locally on 2026-12-26 against real PostgreSQL 17.9 and Redis 8.12.2:
+Run locally on 2026-12-26 against real PostgreSQL 17.9 and Redis 8.12.2 (no live HTTPS URL is deployed from this environment):
 ```
 $ pytest -q
 37 passed in 75.68s (0:01:15)
 
-$ python scripts/verify.py --base-url http://127.0.0.1:8010 --webhook-secret sim-webhook-secret
-== race tests ==
-.....                                                                    [100%]
-5 passed in 42.17s
-== simulator ==
-actors: riders=15 restaurants=2 customers=5 capacity=2
-orders: created=60 paid=60 ready=60 accepted=60 delivered=60
+$ python scripts/simulate.py --base-url http://127.0.0.1:8010 --webhook-secret sim-webhook-secret
+actors: riders=100 restaurants=2 customers=5 capacity=2
+orders: created=300 paid=300 ready=300 accepted=300
+offers: ignored=79 expired=79
+orders_delivered=300
+offers_expired=79
 double_assignments=0
-capacity_violations=0 max_observed_load=2 final_mismatches=0
-http_errors=0 elapsed_s=30.6
+max_rider_load=2
+p95_accept_latency_ms=3295.5
+capacity_violations=0 final_mismatches=0 http_errors=0 elapsed_s=190.6
 RESULT: PASS
 ```
 

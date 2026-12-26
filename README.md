@@ -20,6 +20,17 @@ curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/orders/$ID/track
 ```
 Events: `snapshot`, `status`, `location`, `eta`.
 
+## Rate limiting (bonus)
+Login (per IP + email) and support (per customer) are limited to `RATE_LIMIT_PER_MIN` requests per minute (default 30). Past the limit the API returns 429 `RATE_LIMITED` with `Retry-After`. Show it with a curl loop:
+```
+for i in $(seq 1 31); do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST $BASE/api/auth/login \
+    -H 'Content-Type: application/json' \
+    -d '{"email":"nobody@example.com","password":"wrong"}'
+done
+# first 30 lines: 401, last line: 429
+```
+
 ## How double assignment is prevented
 Order row lock, one pending offer per order (unique index), conditional capacity update with a CHECK, conditional accept using the database clock. See ARCHITECTURE.md.
 

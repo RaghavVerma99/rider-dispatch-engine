@@ -6,6 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import Actor, require_roles
 from app.db import get_session
+from app.ratelimit import enforce_rate_limit
+from app.redis import redis_client
 from app.support.service import admin_delays, support_ask
 
 router = APIRouter(tags=["support"])
@@ -21,6 +23,7 @@ async def ask_support(
     body: SupportAskRequest,
     actor: Actor = Depends(require_roles("customer")),
 ):
+    await enforce_rate_limit(redis_client, route="support", actor_key=str(actor.id))
     return await support_ask(
         customer_id=actor.id,
         question=body.question,

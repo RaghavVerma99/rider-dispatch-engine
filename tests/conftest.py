@@ -44,7 +44,7 @@ def base_url():
             "ADMIN_PASSWORD": ADMIN_PASSWORD,
             "OFFER_TTL_S": "30",
             "DISPATCH_RADIUS_KM": "5",
-            "RATE_LIMIT_PER_MIN": "10000",
+            "RATE_LIMIT_PER_MIN": "30",
             "PYTHONUNBUFFERED": "1",
         }
     )

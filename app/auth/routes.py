@@ -1,12 +1,14 @@
 import re
 from typing import Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.service import login_actor, register_actor
 from app.db import get_session
+from app.ratelimit import enforce_rate_limit
+from app.redis import redis_client
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -49,5 +51,13 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(get_se
 
 
 @router.post("/login")
-async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)):
+async def login(
+    body: LoginRequest, request: Request, session: AsyncSession = Depends(get_session)
+):
+    host = request.client.host if request.client else "unknown"
+    await enforce_rate_limit(
+        redis_client,
+        route="login",
+        actor_key=f"{host}:{body.email.strip().lower()}",
+    )
     return await login_actor(session, email=body.email, password=body.password)

@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
-    rate_limit_per_min: int = 2000
+    rate_limit_per_min: int = 30
 
     @model_validator(mode="before")
     @classmethod

@@ -43,3 +43,6 @@ Reason: route logic risks the 20-point concurrency area. Capacity 2 still works;
 
 ## D14. Client sends item prices
 Reason: no menu service in scope. Cost: not safe for real money. Listed as a known limit.
+
+## D15. Redis fixed-window rate limit on login and support
+Reason: bonus feature, cheap atomic INCR counter with TTL; key per route and actor per minute. Cost: fixed window allows a burst at the boundary; only login and support are limited.

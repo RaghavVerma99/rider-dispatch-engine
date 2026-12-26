@@ -13,24 +13,38 @@ class AppError(Exception):
         code: str,
         message: str,
         details: Any | None = None,
+        headers: dict[str, str] | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details if details is not None else {}
+        self.headers = headers
 
 
 def error_payload(code: str, message: str, details: Any | None = None) -> dict:
     return {"error": {"code": code, "message": message, "details": details if details is not None else {}}}
 
 
-def error_response(status_code: int, code: str, message: str, details: Any | None = None) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content=error_payload(code, message, details))
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: Any | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=error_payload(code, message, details),
+        headers=headers,
+    )
 
 
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
-    return error_response(exc.status_code, exc.code, exc.message, exc.details)
+    return error_response(
+        exc.status_code, exc.code, exc.message, exc.details, exc.headers
+    )
 
 
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

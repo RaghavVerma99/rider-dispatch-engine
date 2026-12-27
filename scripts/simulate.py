@@ -167,6 +167,37 @@ class Stats:
     errors: list[str] = field(default_factory=list)
 
 
+class RetryClient:
+    """Retry transient transport and 5xx failures during injected restarts."""
+
+    def __init__(self, inner: httpx.AsyncClient, window_s: float = 90.0):
+        self.inner = inner
+        self.window_s = window_s
+
+    async def _retry(self, method: str, url: str, **kwargs):
+        delay = 0.1
+        deadline = time.monotonic() + self.window_s
+        while True:
+            try:
+                r = await self.inner.request(method, url, **kwargs)
+                if r.status_code >= 500 and time.monotonic() < deadline:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 1.0)
+                    continue
+                return r
+            except (httpx.TransportError, httpx.TimeoutException):
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 1.0)
+
+    async def get(self, url: str, **kwargs):
+        return await self._retry("GET", url, **kwargs)
+
+    async def post(self, url: str, **kwargs):
+        return await self._retry("POST", url, **kwargs)
+
+
 async def run_simulator(args: argparse.Namespace) -> int:
     secret = (
         args.webhook_secret
@@ -189,7 +220,8 @@ async def run_simulator(args: argparse.Namespace) -> int:
         timeout=timeout,
         limits=limits,
         event_hooks={"response": [count_status]},
-    ) as client:
+    ) as raw_client:
+        client = RetryClient(raw_client)
         health = await client.get("/healthz")
         if health.status_code != 200:
             print(f"health check failed: {health.status_code} {health.text}")
@@ -239,6 +271,15 @@ async def run_simulator(args: argparse.Namespace) -> int:
                     json={"status": "PICKED_UP"},
                     headers=auth(rider["token"]),
                 )
+                if r.status_code == 409:
+                    g = await client.get(
+                        f"/api/orders/{order_id}", headers=auth(rider["token"])
+                    )
+                    if g.status_code == 200 and g.json().get("status") in (
+                        "PICKED_UP",
+                        "DELIVERED",
+                    ):
+                        r = g
                 if r.status_code != 200:
                     errors.append(
                         f"pickup {order_id} failed: {r.status_code} {r.text[:200]}"
@@ -256,6 +297,12 @@ async def run_simulator(args: argparse.Namespace) -> int:
                     json={"status": "DELIVERED"},
                     headers=auth(rider["token"]),
                 )
+                if r.status_code == 409:
+                    g = await client.get(
+                        f"/api/orders/{order_id}", headers=auth(rider["token"])
+                    )
+                    if g.status_code == 200 and g.json().get("status") == "DELIVERED":
+                        r = g
                 if r.status_code != 200:
                     active_by_rider[rider_id] += 1
                     released = False
@@ -457,6 +504,13 @@ async def run_simulator(args: argparse.Namespace) -> int:
                         json={"status": status},
                         headers=auth(restaurant["token"]),
                     )
+                    if s.status_code == 409:
+                        g = await client.get(
+                            f"/api/orders/{order['id']}",
+                            headers=auth(customer["token"]),
+                        )
+                        if g.status_code == 200 and g.json().get("status") == status:
+                            s = g
                     if s.status_code != 200:
                         errors.append(
                             f"{status} {order['id']}: {s.status_code} {s.text[:200]}"

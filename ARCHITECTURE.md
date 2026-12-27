@@ -34,6 +34,8 @@ Supporting indexes cover rider offers/expiry, ready unassigned orders, customer 
 | `geo:riders` | GEO | positions |
 | `riders:last_seen` | sorted set | offline detection |
 | `dispatch:jobs` | stream, group `dispatchers` | orders needing an offer |
+| `sweeper:ready_orders` | set | READY unassigned order ids that gate sweeper DB work |
+| `sweeper:instance:*` | string | per-process key; missing key triggers state reconcile after Redis restart |
 | `order:{id}` | pub/sub channel | tracking events |
 | `rl:{route}:{actor}:{minute}` | counter with TTL | rate limits |
 
@@ -64,9 +66,11 @@ The ACCEPTED to READY update also sets `ready_at = now()` and `next_dispatch_at 
 5. Commit, then publish a status event. A missed publish is logged and does not fail the committed accept.
 
 ### Sweeper (every 1 s)
-1. Each pending offer past `expires_at` (up to 200), one transaction each: lock the order, mark the offer expired only if still pending, release one slot, record `offer_expired`, and make a still-READY unassigned order eligible immediately.
-2. READY, unassigned, no pending offer, `next_dispatch_at <= now()` (up to 200, ordered by `next_dispatch_at`): push `next_dispatch_at` forward by 3 s with a conditional update and `XADD` with `MAXLEN ~ 10000` only when the update wins. This also recovers lost jobs.
-3. Remove riders silent over 60 s from `geo:riders` and `riders:last_seen`.
+`READY` unassigned orders are tracked in `sweeper:ready_orders`. Entries are added when an order becomes READY and removed on accept, cancel, pickup or delivery; a failed Redis update marks the state dirty so the sweeper reconciles it. On startup, after a Redis restart/flush, or after a dirty marker it reconciles the set from Postgres once. While the set is empty the sweeper only cleans offline riders in Redis and does not query Postgres.
+1. Prune tracked ids that are no longer READY and unassigned.
+2. Each pending offer past `expires_at` (up to 200), one transaction each: lock the order, mark the offer expired only if still pending, release one slot, record `offer_expired`, and make a still-READY unassigned order eligible immediately.
+3. READY, unassigned, no pending offer, `next_dispatch_at <= now()` (up to 200, ordered by `next_dispatch_at`): push `next_dispatch_at` forward by 3 s with a conditional update and `XADD` with `MAXLEN ~ 10000` only when the update wins. This also recovers lost jobs.
+4. Remove riders silent over 60 s from `geo:riders` and `riders:last_seen`.
 
 ### Cancel
 Customer may cancel PLACED or ACCEPTED; restaurant and admin may cancel before PICKED_UP. Lock the order, apply the conditional update to CANCELLED, then cancel a pending offer and release its slot, or release the assigned rider's slot.
@@ -101,10 +105,12 @@ Before pickup with a known rider position: `max(rider to restaurant, prep remain
 | Failure | Result |
 | --- | --- |
 | Worker crashes mid-job | Transaction rolls back; message is unacked; sweeper requeues the READY order |
-| Redis restarts | Worker catches `NOGROUP` and recreates the stream group; sweeper requeues READY orders, recreating jobs even if an `XADD` failed; positions rebuild from pings within 5 s; missed post-commit status/payment publishes are logged |
-| Postgres down | Requests fail with 500 `INTERNAL_ERROR`; `/healthz` returns 503 with `{"status":"unhealthy"}`; nothing is assigned |
+| Redis restarts | Worker catches `NOGROUP` and recreates the stream group; sweeper detects its missing instance key, reconciles READY orders and requeues them even if an `XADD` failed; positions rebuild from pings within 5 s; missed post-commit status/payment publishes are logged |
+| Postgres down | Requests fail with 500 `INTERNAL_ERROR`; nothing is assigned; `/healthz` checks only Redis and still returns 200 `{"status":"ok","redis":"ok"}`, or 503 `{"status":"unhealthy"}` if Redis is down |
 | LLM down or slow (over 5 s) | Template answer |
 | Two app instances | Safe: locks and constraints live in Postgres; the Redis stream consumer group shares jobs |
 
 ## 7. Configuration
-`DATABASE_URL`, `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`, `REDIS_URL`, `REDIS_MAX_CONNECTIONS=100`, `REDIS_PUBSUB_MAX_CONNECTIONS=200`, `JWT_SECRET`, `JWT_TTL_SECONDS=86400`, `PAYMENT_WEBHOOK_SECRET`, `ENABLE_EVAL=false`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `DISPATCH_RADIUS_KM=5`, `OFFER_TTL_S=30`, `RIDER_SPEED_KMH=20`, `ROAD_FACTOR=1.3`, `PREP_TIME_MIN=15`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `RATE_LIMIT_PER_MIN=30`. Blank values in `.env` are ignored and use the defaults.
+`DATABASE_URL` accepts `postgresql://` or `postgres://` and is converted to `postgresql+asyncpg://`; `sslmode` becomes asyncpg's `ssl` connect argument and `channel_binding` is dropped because asyncpg does not implement SCRAM channel binding. `/` redirects to `/docs`; `/healthz` never queries Postgres. The Docker image reads `PORT` and listens on `0.0.0.0`.
+
+`DATABASE_URL`, `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`, `REDIS_URL`, `REDIS_MAX_CONNECTIONS=100`, `REDIS_PUBSUB_MAX_CONNECTIONS=200`, `JWT_SECRET`, `JWT_TTL_SECONDS=86400`, `PAYMENT_WEBHOOK_SECRET`, `ENABLE_EVAL=false`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `DISPATCH_RADIUS_KM=5`, `OFFER_TTL_S=30`, `RIDER_SPEED_KMH=20`, `ROAD_FACTOR=1.3`, `PREP_TIME_MIN=15`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `RATE_LIMIT_PER_MIN=30`, `PORT=8000`. Blank values in `.env` are ignored and use the defaults.

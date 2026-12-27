@@ -6,7 +6,9 @@ I built a FastAPI backend that takes food orders, dispatches them to riders, and
 
 ## Live link
 
-There is no live link. I did not deploy this repo, and the GitHub repo has no homepage or deployment URL. API docs are at `/docs` when the server runs locally.
+There is no live link. I did not deploy this repo, and the GitHub repo has no homepage or deployment URL. API docs are at `/docs` when the server runs locally, and `/` redirects there.
+
+The Dockerfile is ready for Render: it listens on `0.0.0.0:$PORT`, and `DATABASE_URL` accepts a `postgresql://` URL, converts it for asyncpg, maps `sslmode` to asyncpg's `ssl` setting and drops `channel_binding`, which asyncpg does not support. The app applies `app/schema.sql` at startup. `/healthz` checks only Redis, not Postgres, and the sweeper only queries Postgres while READY orders are tracked in Redis, so an idle sweeper does not poll the database.
 
 I ran this on Windows Git Bash with Python 3.14.11, PostgreSQL 17.9 and Redis 8.12.2. Local PostgreSQL needs a `tomato` database for the default `DATABASE_URL`, with user and password `postgres`/`postgres`. Start the API in one terminal:
 
@@ -64,10 +66,10 @@ I use PostgreSQL locks and constraints, not Redis locks. The dispatch worker loc
 
 ## What I tested with real numbers
 
-I ran `python -m pytest -q` from the active venv and got 42 passed, 1 warning in 103.60s. The warning is PyJWT's key-length warning for the 24-byte test secret in `tests/conftest.py`. The tests cover auth, error shapes, order fields, idempotency, every state transition, raw-body webhook signatures, offers and expiry, capacity races, SSE events, support grounding, admin delays and rate limits.
+I ran `python -m pytest -q` from the active venv and got 48 passed, 1 warning in 94.85s. The warning is PyJWT's key-length warning for the 24-byte test secret in `tests/conftest.py`. The tests cover auth, error shapes, order fields, idempotency, every state transition, raw-body webhook signatures, offers and expiry, capacity races, SSE events, support grounding, admin delays and rate limits.
 
-I ran `python scripts/simulate.py --base-url http://localhost:8000 --webhook-secret dev-webhook-secret` against the local API. It delivered 300 of 300 orders with 0 double assignments, 0 capacity violations, max rider load 2, 0 HTTP errors, 0 HTTP 5xx, 0 HTTP 429, p50 accept latency 1296.6 ms, p95 accept latency 5407.0 ms, in 221.7s, and printed `RESULT: PASS`. The run ignored and expired 72 offers. I also restarted Redis at 40 s and the API at 85 s during an earlier local 300-order run; all 300 orders delivered with 0 stuck orders, 0 load mismatches and 0 riders holding two slots for one order, with one Redis-down location ping returning 500 and being retried. The Redis shutdown test is in `tests/test_resilience.py`.
+Using the Docker command's `0.0.0.0:$PORT` shell line on port 8123 with `DATABASE_URL=postgresql://...?...&sslmode=disable&channel_binding=require`, `/healthz` returned 200, `/` redirected to `/docs`, and startup created the schema tables. I ran `python scripts/simulate.py --base-url http://localhost:8123 --webhook-secret dev-webhook-secret` against that server. It delivered 300 of 300 orders with 0 double assignments, 0 capacity violations, max rider load 2, 0 HTTP errors, 0 HTTP 5xx, 0 HTTP 429, p50 accept latency 933.0 ms, p95 accept latency 3679.8 ms, in 224.4s, and printed `RESULT: PASS`. The run ignored and expired 80 offers. I also restarted Redis at 40 s and the API at 85 s during an earlier local 300-order run; all 300 orders delivered with 0 stuck orders, 0 load mismatches and 0 riders holding two slots for one order, with one Redis-down location ping returning 500 and being retried. The Redis shutdown test is in `tests/test_resilience.py`.
 
 ## What is missing
 
-I did not deploy it, so there is no live HTTPS URL and I could not run the simulator against a live host. The repo ships dev defaults for JWT, webhook, admin and Postgres credentials; override them before hosting. No LLM key is set locally, so support uses its template, and the LLM wording path is tested only against a local fake server. There is no frontend, no refunds, no menus, no location history, no road routing and no batching.
+I did not deploy it, so there is no live HTTPS URL and I could not run the simulator against a live host. The repo ships dev defaults for JWT, webhook, admin and Postgres credentials; override them before hosting. No LLM key is set locally, so support uses its template, and the LLM wording path is tested only against a local fake server. There is no frontend, no refunds, no menus, no location history, no road routing and no batching. Docker is not installed on this machine, so I ran the container command directly rather than building the image.

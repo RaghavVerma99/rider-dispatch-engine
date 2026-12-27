@@ -18,7 +18,7 @@ Reason: otherwise a rider can hold more offers than free slots and accept all of
 Reason: matches offering to the nearest rider, then the next. Cost: slower than broadcasting to several riders.
 
 ## D6. Redis stream plus a database sweeper
-Reason: the stream satisfies queue-driven dispatch; the sweeper recovers anything lost. Cost: a 1 s polling query and Redis command usage.
+Reason: the stream satisfies queue-driven dispatch; the sweeper recovers anything lost. Cost: Redis polling every second, and Postgres queries only while READY orders are tracked in Redis.
 
 ## D7. Positions live only in Redis
 Reason: very frequent, short-lived writes. Cost: no location history.
@@ -52,3 +52,6 @@ Reason: each SSE stream holds one pub/sub connection, so streams exhausted the s
 
 ## D17. Database commit is authoritative over Redis side effects
 Reason: failing a request after its database transaction committed left clients unsure about state the database had already changed. Post-commit status publishes and dispatch enqueues log failures; the READY flag and sweeper recover dispatch jobs, and clients can refetch. Cost: a notification may be missed until the next status update or snapshot.
+
+## D18. Render-ready container and lazy DB checks
+Reason: Render supplies `PORT`, a `postgresql://` `DATABASE_URL` with libpq SSL parameters, and a health check that should not depend on Postgres. The container binds `0.0.0.0:$PORT`, schema.sql runs at startup, `sslmode` maps to asyncpg `ssl`, `channel_binding` is dropped, `/` redirects to `/docs`, and `/healthz` checks only Redis. The sweeper tracks READY orders in Redis so an idle sweeper never polls Postgres. Cost: asyncpg cannot enforce `channel_binding=require`, and a startup/restart reconcile still reads Postgres once.

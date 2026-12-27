@@ -32,7 +32,27 @@ async def _assert_invariants(db):
     )
     assert multi == 0, f"order(s) with two accepted offers: {multi}"
 
-    # Check 2: no rider is over capacity or negative, and load equals pending
+    # Check 2: no rider has two slots for the same order.
+    duplicate_slots = await db.fetchval(
+        """
+        SELECT count(*) FROM (
+            SELECT rider_id, order_id
+            FROM (
+                SELECT rider_id, order_id FROM offers WHERE status = 'pending'
+                UNION ALL
+                SELECT rider_id, id AS order_id FROM orders
+                WHERE rider_id IS NOT NULL AND status IN ('READY', 'PICKED_UP')
+            ) slots
+            GROUP BY rider_id, order_id
+            HAVING count(*) > 1
+        ) bad
+        """
+    )
+    assert duplicate_slots == 0, (
+        f"rider(s) with two slots for one order: {duplicate_slots}"
+    )
+
+    # Check 3: no rider is over capacity or negative, and load equals pending
     # offers plus active (READY/PICKED_UP) assigned orders.
     bad_load = await db.fetchval(
         "SELECT count(*) FROM riders WHERE load < 0 OR load > capacity"

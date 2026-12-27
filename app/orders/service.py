@@ -7,7 +7,7 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dispatch.queue import enqueue_dispatch
+from app.dispatch.queue import enqueue_dispatch, track_ready_order, untrack_ready_order
 from app.errors import AppError
 
 logger = logging.getLogger("tomato.orders")
@@ -367,11 +367,14 @@ async def update_order_status(
         publish_status = target_status
 
     if should_enqueue:
+        await track_ready_order(redis, order_id)
         try:
             await enqueue_dispatch(redis, order_id)
         except Exception:
             # READY sets next_dispatch_at=now(), so the sweeper requeues it.
             logger.warning("failed to enqueue order %s; sweeper will retry", order_id, exc_info=True)
+    if target_status in {"PICKED_UP", "DELIVERED", "CANCELLED"}:
+        await untrack_ready_order(redis, order_id)
     if publish_status:
         await publish_order_status(redis, str(order_id), publish_status, **publish_extra)
     return result_order

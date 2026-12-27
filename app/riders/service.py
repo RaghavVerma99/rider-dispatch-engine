@@ -6,6 +6,7 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.dispatch.queue import untrack_ready_order
 from app.errors import AppError
 from app.orders.service import publish_order_status
 
@@ -175,6 +176,7 @@ async def accept_offer(
             }
 
     if assigned:
+        await untrack_ready_order(redis, order_id)
         await publish_order_status(
             redis,
             str(order_id),

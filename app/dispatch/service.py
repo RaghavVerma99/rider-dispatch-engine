@@ -10,7 +10,13 @@ from sqlalchemy import bindparam, text
 
 from app.config import settings
 from app.db import SessionLocal
-from app.dispatch.queue import DISPATCH_GROUP, DISPATCH_STREAM, enqueue_dispatch
+from app.dispatch.queue import (
+    DISPATCH_GROUP,
+    DISPATCH_STREAM,
+    SWEEP_ORDERS_KEY,
+    consume_sweeper_dirty,
+    enqueue_dispatch,
+)
 from app.redis import redis_client
 
 logger = logging.getLogger("tomato.dispatch")
@@ -370,15 +376,83 @@ async def cleanup_offline_riders(redis: Redis) -> None:
     await pipe.execute()
 
 
+async def reconcile_sweeper_orders(redis: Redis) -> None:
+    active = set(await redis.smembers(SWEEP_ORDERS_KEY))
+    async with SessionLocal() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT id FROM orders WHERE status = 'READY' AND rider_id IS NULL"
+                )
+            )
+        ).scalars().all()
+    ready = {str(order_id) for order_id in rows}
+    to_add = ready - active
+    to_remove = active - ready
+    if not to_add and not to_remove:
+        return
+    pipe = redis.pipeline()
+    if to_add:
+        pipe.sadd(SWEEP_ORDERS_KEY, *sorted(to_add))
+    if to_remove:
+        pipe.srem(SWEEP_ORDERS_KEY, *sorted(to_remove))
+    await pipe.execute()
+
+
+async def prune_sweeper_orders(redis: Redis) -> bool:
+    active = set(await redis.smembers(SWEEP_ORDERS_KEY))
+    if not active:
+        return False
+    valid_ids: list[uuid.UUID] = []
+    invalid: set[str] = set()
+    for value in active:
+        try:
+            valid_ids.append(uuid.UUID(str(value)))
+        except ValueError:
+            invalid.add(value)
+    ready: set[str] = set()
+    if valid_ids:
+        query = text(
+            """
+            SELECT id FROM orders
+            WHERE id IN :ids AND status = 'READY' AND rider_id IS NULL
+            """
+        ).bindparams(bindparam("ids", expanding=True))
+        async with SessionLocal() as session:
+            rows = (await session.execute(query, {"ids": valid_ids})).scalars().all()
+            ready = {str(order_id) for order_id in rows}
+    stale = (active - ready) | invalid
+    if stale:
+        await redis.srem(SWEEP_ORDERS_KEY, *sorted(stale))
+    return bool(ready)
+
+
 async def sweep_once(redis: Redis) -> None:
-    await sweep_expired_offers(redis)
-    await requeue_ready_orders(redis)
+    # The Redis set tracks READY unassigned orders. If it is empty there is no
+    # offer to expire and no order to requeue, so the sweeper stays off Postgres.
+    if await prune_sweeper_orders(redis):
+        await sweep_expired_offers(redis)
+        await requeue_ready_orders(redis)
     await cleanup_offline_riders(redis)
 
 
 async def run_sweeper(redis: Redis) -> None:
+    # A per-instance Redis key detects a Redis flush/restart while this process
+    # is still alive; the startup reconcile covers orders left READY in Postgres.
+    instance_key = f"sweeper:instance:{uuid.uuid4().hex}"
+    initialized = False
+    needs_reconcile = True
     while True:
         try:
+            if consume_sweeper_dirty():
+                needs_reconcile = True
+            if not initialized or not await redis.exists(instance_key):
+                await redis.set(instance_key, "1")
+                initialized = True
+                needs_reconcile = True
+            if needs_reconcile:
+                await reconcile_sweeper_orders(redis)
+                needs_reconcile = False
             await sweep_once(redis)
         except asyncio.CancelledError:
             raise

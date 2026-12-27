@@ -4,12 +4,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth.routes import router as auth_router
 from app.auth.service import seed_admin
-from app.db import SessionLocal, check_db, engine, init_schema
+from app.db import SessionLocal, engine, init_schema
 from app.dispatch.service import run_sweeper, run_worker
 from app.errors import (
     AppError,
@@ -60,15 +60,19 @@ async def unhandled_exception_handler(request, exc):
     return error_response(500, "INTERNAL_ERROR", "Internal server error")
 
 
+@app.get("/", include_in_schema=False)
+async def root():
+    return RedirectResponse(url="/docs")
+
+
 @app.get("/healthz")
 async def healthz():
     try:
-        await check_db()
         await check_redis()
     except Exception:
         logger.exception("health check failed")
         return JSONResponse(status_code=503, content={"status": "unhealthy"})
-    return {"status": "ok", "db": "ok", "redis": "ok"}
+    return {"status": "ok", "redis": "ok"}
 
 
 app.include_router(auth_router)

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import uuid
 
 from redis.asyncio import Redis
@@ -8,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dispatch.queue import enqueue_dispatch
 from app.errors import AppError
+
+logger = logging.getLogger("tomato.orders")
 
 ALLOWED_TARGETS = {
     "customer": {"CANCELLED"},
@@ -37,7 +40,12 @@ def order_to_dict(row) -> dict:
 
 async def publish_order_status(redis: Redis, order_id: str, status: str, **extra) -> None:
     event = {"type": "status", "order_id": str(order_id), "status": status, **extra}
-    await redis.publish(f"order:{order_id}", json.dumps(event))
+    try:
+        await redis.publish(f"order:{order_id}", json.dumps(event))
+    except Exception:
+        # The database commit is authoritative; a missed notification is
+        # recoverable by the next status update or SSE snapshot.
+        logger.warning("failed to publish status for order %s", order_id, exc_info=True)
 
 
 async def create_order(
@@ -359,7 +367,11 @@ async def update_order_status(
         publish_status = target_status
 
     if should_enqueue:
-        await enqueue_dispatch(redis, order_id)
+        try:
+            await enqueue_dispatch(redis, order_id)
+        except Exception:
+            # READY sets next_dispatch_at=now(), so the sweeper requeues it.
+            logger.warning("failed to enqueue order %s; sweeper will retry", order_id, exc_info=True)
     if publish_status:
         await publish_order_status(redis, str(order_id), publish_status, **publish_extra)
     return result_order

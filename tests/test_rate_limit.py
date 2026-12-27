@@ -1,10 +1,18 @@
+from types import SimpleNamespace
+
 import pytest
 
 from tests.helpers import auth, eval_actors, place_order
 
 
 @pytest.mark.asyncio
-async def test_login_rate_limited_with_retry_after(client, redis):
+async def test_login_rate_limited_with_retry_after(client, redis, monkeypatch):
+    # Keep all attempts in one fixed-window minute even when password hashing
+    # makes the test run slowly on CI or a busy developer machine.
+    monkeypatch.setattr(
+        "app.ratelimit.time",
+        SimpleNamespace(time=lambda: 1_750_000_000.0),
+    )
     body = {"email": "nobody@test.local", "password": "wrong-password"}
     for _ in range(30):
         r = await client.post("/api/auth/login", json=body)

@@ -1,4 +1,5 @@
 from functools import lru_cache
+import os
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +36,21 @@ class Settings(BaseSettings):
         if isinstance(data, dict):
             return {k: v for k, v in data.items() if v != ""}
         return data
+
+
+def validate_runtime_secrets(settings: Settings, *, production: bool) -> None:
+    """Refuse to run production auth with the documented development key."""
+    if not production:
+        return
+    secret = settings.jwt_secret.strip()
+    if secret == "dev-jwt-secret-change-me" or len(secret.encode("utf-8")) < 32:
+        raise RuntimeError("Production JWT_SECRET must be at least 32 bytes and non-default")
+
+
+def is_production_runtime() -> bool:
+    return os.getenv("APP_ENV", "").lower() == "production" or bool(
+        os.getenv("RENDER_SERVICE_ID")
+    )
 
 
 @lru_cache

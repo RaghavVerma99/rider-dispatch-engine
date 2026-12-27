@@ -9,6 +9,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth.routes import router as auth_router
 from app.auth.service import seed_admin
+from app.config import is_production_runtime, settings, validate_runtime_secrets
 from app.db import SessionLocal, engine, init_schema
 from app.dispatch.service import run_sweeper, run_worker
 from app.errors import (
@@ -33,6 +34,7 @@ logger = logging.getLogger("tomato")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_runtime_secrets(settings, production=is_production_runtime())
     await init_schema()
     async with SessionLocal() as session:
         await seed_admin(session)

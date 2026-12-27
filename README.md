@@ -6,7 +6,7 @@ I built a FastAPI backend that takes food orders, dispatches them to riders, and
 
 ## Live link
 
-There is no live link. I did not deploy this repo, and the GitHub repo has no homepage or deployment URL. API docs are at `/docs` when the server runs locally, and `/` redirects there.
+Live API: https://rider-dispatch-engine.onrender.com. OpenAPI docs are at [https://rider-dispatch-engine.onrender.com/docs](https://rider-dispatch-engine.onrender.com/docs), and `/` redirects there. The Render service requires reachable `DATABASE_URL` and `REDIS_URL` values and a high-entropy `JWT_SECRET` of at least 32 bytes. Startup refuses the documented development JWT secret in a Render or production runtime. Set a separate `PAYMENT_WEBHOOK_SECRET` before enabling real payment-provider traffic.
 
 The Dockerfile is ready for Render: it listens on `0.0.0.0:$PORT`, and `DATABASE_URL` accepts a `postgresql://` URL, converts it for asyncpg, maps `sslmode` to asyncpg's `ssl` setting and drops `channel_binding`, which asyncpg does not support. The app applies `app/schema.sql` at startup. `/healthz` checks only Redis, not Postgres, and the sweeper only queries Postgres while READY orders are tracked in Redis, so an idle sweeper does not poll the database.
 
@@ -72,4 +72,4 @@ Using the Docker command's `0.0.0.0:$PORT` shell line on port 8123 with `DATABAS
 
 ## What is missing
 
-I did not deploy it, so there is no live HTTPS URL and I could not run the simulator against a live host. The repo ships dev defaults for JWT, webhook, admin and Postgres credentials; override them before hosting. No LLM key is set locally, so support uses its template, and the LLM wording path is tested only against a local fake server. There is no frontend, no refunds, no menus, no location history, no road routing and no batching. Docker is not installed on this machine, so I ran the container command directly rather than building the image.
+The live service is on Render's free plan and may sleep when idle. The repo ships development defaults for webhook, admin and Postgres credentials; override them before hosting. No LLM key is set locally, so support uses its template, and the LLM wording path is tested only against a local fake server. There is no frontend, no refunds, no menus, no location history, no road routing and no batching. Docker is not installed on this machine, so I ran the container command directly rather than building the image.

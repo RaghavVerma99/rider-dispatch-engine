@@ -4,12 +4,14 @@ import time
 from datetime import datetime, timezone
 
 from fastapi.responses import StreamingResponse
+from redis.exceptions import RedisError
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db import SessionLocal
+from app.errors import AppError
 from app.orders.service import order_to_dict
 
 
@@ -129,17 +131,9 @@ async def authorize_tracking(session: AsyncSession, *, order_id, actor) -> None:
         raise AppError(403, "FORBIDDEN", "You cannot track this order")
 
 
-async def tracking_stream(order_id, redis: Redis):
+async def tracking_stream(order_id, redis: Redis, pubsub, order: dict, rider_pos):
     channel = f"order:{order_id}"
-    pubsub = redis.pubsub()
-    # Subscribe before reading the DB snapshot so no event falls into a gap.
-    await pubsub.subscribe(channel)
     try:
-        async with SessionLocal() as session:
-            order = await fetch_tracking_order(session, order_id)
-        if order is None:
-            return
-        rider_pos = await get_rider_position(redis, order["rider_id"])
         yield sse_event("snapshot", build_snapshot(order, rider_pos))
         current_order = order
         if order["status"] in ("DELIVERED", "CANCELLED"):
@@ -210,9 +204,36 @@ async def tracking_stream(order_id, redis: Redis):
             pass
 
 
-def stream_response(order_id, redis: Redis) -> StreamingResponse:
+async def stream_response(order_id, redis: Redis) -> StreamingResponse:
+    channel = f"order:{order_id}"
+    pubsub = redis.pubsub()
+    try:
+        # Establish the subscription before fetching the snapshot to avoid a gap.
+        # Complete both steps before StreamingResponse sends HTTP 200 headers.
+        await pubsub.subscribe(channel)
+        async with SessionLocal() as session:
+            order = await fetch_tracking_order(session, order_id)
+        if order is None:
+            raise AppError(404, "NOT_FOUND", "Order not found")
+        rider_pos = await get_rider_position(redis, order["rider_id"])
+    except RedisError as exc:
+        try:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+        except Exception:
+            pass
+        raise AppError(
+            503, "SERVICE_UNAVAILABLE", "Tracking is temporarily unavailable"
+        ) from exc
+    except Exception:
+        try:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+        except Exception:
+            pass
+        raise
     return StreamingResponse(
-        tracking_stream(order_id, redis),
+        tracking_stream(order_id, redis, pubsub, order, rider_pos),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

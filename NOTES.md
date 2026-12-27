@@ -13,3 +13,4 @@ Bug log: symptom, cause, fix.
 - Simulator loops exited permanently on the first transport error or 5xx during injected restarts, leaving unfinished orders: added bounded retry for transient errors and status reconciliation after a lost response; 5xx responses remain counted in the output.
 - Production accepted JWTs signed with the public development key: added startup validation requiring a non-default JWT secret of at least 32 bytes in production and a regression test for both rejection and acceptance.
 - Render health previously failed because its Redis URL was missing: configured the same-region Key Value URL and added a regression check that reports 503 when Redis is unreachable.
+- Tracking returned empty HTTP 200 streams when the initial Redis subscription failed: moved subscription and snapshot preparation before response headers and return a standard 503 on Redis failure.

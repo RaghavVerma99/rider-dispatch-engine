@@ -19,4 +19,4 @@ async def track_order(
     # would keep a pool connection checked out for the lifetime of the stream.
     async with SessionLocal() as session:
         await authorize_tracking(session, order_id=order_id, actor=actor)
-    return stream_response(order_id, pubsub_redis_client)
+    return await stream_response(order_id, pubsub_redis_client)

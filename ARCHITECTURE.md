@@ -82,7 +82,7 @@ Conditional update PICKED_UP to DELIVERED by the assigned rider, then `load = lo
 Rider-only and own-id only. Read active order ids from `orders`, then in one Redis pipeline `GEOADD geo:riders`, `ZADD riders:last_seen` and publish a location event to each active order channel. Positions are never written to Postgres.
 
 ### Tracking (SSE)
-Authorize with a short database session that closes before streaming, subscribe to `order:{id}` with the separate pub/sub Redis pool, then send a `snapshot` read from the database, so no event falls in the gap. Events: `snapshot`, `status`, `location`, `eta`. Status events refetch the order from the database; location events update the rider position and ETA. Heartbeat every 15 s. Close after DELIVERED or CANCELLED. A stream never holds a database connection while idle.
+Authorize with a short database session that closes before streaming. Before sending HTTP response headers, subscribe to `order:{id}` with the separate pub/sub Redis pool, then read the database snapshot, so no event falls in the gap. If initial Redis access fails, return a standard 503 error instead of an empty 200 stream. Events: `snapshot`, `status`, `location`, `eta`. Status events refetch the order from the database; location events update the rider position and ETA. Heartbeat every 15 s. Close after DELIVERED or CANCELLED. A stream never holds a database connection while idle.
 
 ### Payment webhook
 1. Read the raw body. Parse `t` and `v1`; constant-time compare HMAC-SHA256 (401 `BAD_SIGNATURE`). Reject `abs(now - t) > 300` with 400 `STALE_SIGNATURE`. Unknown event types return `{"status":"ignored"}` before touching the database.

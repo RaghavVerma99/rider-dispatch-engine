@@ -5,6 +5,7 @@ import uuid
 
 import httpx
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from tests.conftest import ADMIN_EMAIL, ADMIN_PASSWORD
 from tests.helpers import (
@@ -319,9 +320,32 @@ async def test_sse_100_concurrent_streams_do_not_exhaust_api(client, db, redis):
     finally:
         release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
-
     assert not failures, failures[:5]
 
+
+@pytest.mark.asyncio
+async def test_sse_returns_service_error_when_initial_redis_subscribe_fails():
+    from app.errors import AppError
+    from app.tracking.service import stream_response
+
+    class FailingPubSub:
+        async def subscribe(self, channel):
+            raise RedisConnectionError("redis unavailable")
+
+        async def unsubscribe(self, channel):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class FailingRedis:
+        def pubsub(self):
+            return FailingPubSub()
+
+    with pytest.raises(AppError) as failed:
+        await stream_response(uuid.uuid4(), FailingRedis())
+    assert failed.value.status_code == 503
+    assert failed.value.code == "SERVICE_UNAVAILABLE"
 
 @pytest.mark.asyncio
 async def test_admin_can_track_any_order(client, db, redis):

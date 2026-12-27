@@ -7,7 +7,7 @@ Backend for food-delivery dispatch. One FastAPI app, PostgreSQL, Redis. No front
 Priority order: correctness of dispatch > exact API contract > tests > everything else.
 
 ## Stack
-Python 3.12, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2 async with asyncpg (plain SQL via `text()` for locking paths), redis-py asyncio, PyJWT, passlib[bcrypt] or argon2-cffi, httpx, pytest + pytest-asyncio.
+Python 3.12, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2 async with asyncpg (plain SQL via `text()` for locking paths), redis-py asyncio, PyJWT, argon2-cffi, httpx, pytest + pytest-asyncio.
 
 ## Layout
 ```
@@ -21,7 +21,7 @@ tests/             integration tests against real Postgres and Redis
 scripts/simulate.py
 docker-compose.yml  Dockerfile  .env.example  README.md
 ```
-Each module holds `routes.py` (HTTP only) and `service.py` (logic and SQL).
+HTTP modules hold `routes.py` (HTTP only) and `service.py` (logic and SQL); `dispatch/` holds `service.py` and `queue.py`. `ratelimit.py` and `logging_filters.py` are shared helpers.
 
 ## Commands
 ```

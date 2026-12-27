@@ -1,82 +1,73 @@
 # Tomato Dispatch
 
-Backend for assigning food orders to riders, with live tracking.
+## What this does
 
-Live: not deployed from this environment (no hosting credentials) · API docs: `/docs` when running locally
+I built a FastAPI backend that takes food orders, dispatches them to riders, and streams tracking updates over SSE. It stores orders, offers and locks in PostgreSQL, keeps rider positions and dispatch jobs in Redis, and verifies signed payment webhooks over the raw request body.
 
-## Three-line description
-Tomato Dispatch is a single FastAPI backend backed by PostgreSQL and Redis for food-order assignment.
-It has idempotent orders, a signed payment webhook, queue-driven 30-second rider offers with capacity-safe row locks, SSE tracking with ETA, grounded support answers, delay reasons and rate limiting.
-All 39 tests pass and the HTTP simulator reports zero double assignments and zero capacity violations; it was run locally against real PostgreSQL and Redis, not on a live HTTPS host.
+## Live link
 
-## Run
-```
-cp .env.example .env
-docker compose up --build
-pytest -q
-python scripts/simulate.py --base-url http://localhost:8000
-```
-Health check: `GET /healthz` returns 200 when Postgres and Redis are reachable.
+There is no live link. I did not deploy this repo, and the GitHub repo has no homepage or deployment URL. API docs are at `/docs` when the server runs locally.
 
-`scripts/simulate.py` uses `POST /api/eval/actors` when `ENABLE_EVAL=true` (the docker-compose default) and falls back to `/api/auth/register` otherwise. It signs payment webhooks with `--webhook-secret`, `PAYMENT_WEBHOOK_SECRET`, or the compose default `dev-webhook-secret`. The test suite creates its own `tomato_test` database if missing; override with `TEST_DATABASE_URL` and `TEST_REDIS_URL` if needed.
+I ran this on Windows Git Bash with Python 3.14.11, PostgreSQL 17.9 and Redis 8.12.2. Local PostgreSQL needs a `tomato` database for the default `DATABASE_URL`, with user and password `postgres`/`postgres`. Start the API in one terminal:
 
-## F14: race tests and simulator in one command
-With the API running at `$BASE`, run the dispatch race suite (`tests/test_dispatch_race.py`, including 100 riders / 300 orders with several concurrent workers) and the simulator:
+```bash
+. .venv/Scripts/activate
+export PAYMENT_WEBHOOK_SECRET=dev-webhook-secret
+python -m uvicorn app.main:app --port 8000
 ```
-python scripts/verify.py --base-url http://localhost:8000
-```
-Pass `--webhook-secret ...` if the API uses a non-default webhook secret. The race inventory and the SQL predicate that stops each race are in [RACES.md](RACES.md).
 
-## Tracking
-`GET /api/orders/:id/track` (SSE). Auth by header or `?token=`.
-```
-curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/orders/$ID/track
-```
-Events: `snapshot`, `status`, `location`, `eta`. Heartbeat every 15 s; closes after `DELIVERED` or `CANCELLED`.
+## One curl walkthrough from order to delivery
 
-## Rate limiting (bonus)
-Login (per IP + email) and support (per customer) are limited to `RATE_LIMIT_PER_MIN` requests per minute (default 30). Past the limit the API returns 429 `RATE_LIMITED` with `Retry-After`. Show it with a curl loop:
-```
-for i in $(seq 1 31); do
-  curl -s -o /dev/null -w "%{http_code}\n" -X POST $BASE/api/auth/login \
-    -H 'Content-Type: application/json' \
-    -d '{"email":"nobody@example.com","password":"wrong"}'
+Run this bash block in a second terminal while the API is running. It registers a customer, restaurant and rider, places and pays for an order, accepts the rider offer, picks up and delivers it, then prints the order with `"status":"DELIVERED"`. Python is only used to read JSON fields, and OpenSSL signs the webhook.
+
+```bash
+set -euo pipefail
+BASE=http://localhost:8000
+n=$(date +%s%N)
+field() { python -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+
+CUSTOMER=$(curl -s -X POST "$BASE/api/auth/register" -H 'Content-Type: application/json' -d "{\"email\":\"c$n@example.com\",\"password\":\"password123\",\"role\":\"customer\"}")
+RESTAURANT=$(curl -s -X POST "$BASE/api/auth/register" -H 'Content-Type: application/json' -d "{\"email\":\"r$n@example.com\",\"password\":\"password123\",\"role\":\"restaurant\",\"lat\":28.47,\"lng\":77.50}")
+RIDER=$(curl -s -X POST "$BASE/api/auth/register" -H 'Content-Type: application/json' -d "{\"email\":\"d$n@example.com\",\"password\":\"password123\",\"role\":\"rider\",\"lat\":28.47,\"lng\":77.50,\"capacity\":2}")
+CT=$(field token <<<"$CUSTOMER"); RT=$(field token <<<"$RESTAURANT"); RID=$(field id <<<"$RESTAURANT"); DID=$(field id <<<"$RIDER"); DT=$(field token <<<"$RIDER")
+
+ORDER=$(curl -s -X POST "$BASE/api/orders" -H "Authorization: Bearer $CT" -H "Idempotency-Key: walk-$n" -H 'Content-Type: application/json' -d "{\"restaurant_id\":\"$RID\",\"items\":[{\"name\":\"Biryani\",\"qty\":1,\"price\":25000}],\"delivery\":{\"lat\":28.47,\"lng\":77.50}}")
+OID=$(field id <<<"$ORDER"); TOTAL=$(field total <<<"$ORDER")
+
+RAW="{\"id\":\"evt-$n\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"$OID\",\"amount\":$TOTAL}}"
+T=$(date +%s)
+SIG=$(printf '%s' "$T.$RAW" | openssl dgst -sha256 -hmac dev-webhook-secret -hex | awk '{print $2}')
+curl -s -X POST "$BASE/api/payments/webhook" -H 'Content-Type: application/json' -H "X-Signature: t=$T,v1=$SIG" --data-binary "$RAW"; echo
+
+for status in ACCEPTED READY; do
+  curl -s -X POST "$BASE/api/orders/$OID/status" -H "Authorization: Bearer $RT" -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"; echo
 done
-# first 30 lines: 401, last line: 429
+
+curl -s -o /dev/null -w 'ping %{http_code}\n' -X POST "$BASE/api/riders/$DID/location" -H "Authorization: Bearer $DT" -H 'Content-Type: application/json' -d '{"lat":28.47,"lng":77.50}'
+for i in $(seq 1 20); do
+  OFFERS=$(curl -s "$BASE/api/riders/$DID/offers" -H "Authorization: Bearer $DT")
+  OFFER_ID=$(python -c 'import json,sys; o=json.load(sys.stdin)["offers"]; print(o[0]["offer_id"] if o else "")' <<<"$OFFERS")
+  [ -n "$OFFER_ID" ] && break
+  sleep 0.5
+done
+curl -s -X POST "$BASE/api/riders/$DID/offers/$OFFER_ID/accept" -H "Authorization: Bearer $DT"; echo
+
+for status in PICKED_UP DELIVERED; do
+  curl -s -X POST "$BASE/api/orders/$OID/status" -H "Authorization: Bearer $DT" -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"; echo
+done
+curl -s "$BASE/api/orders/$OID" -H "Authorization: Bearer $CT"; echo
 ```
 
 ## How double assignment is prevented
-Order row lock, one pending offer per order (unique index), conditional capacity update with a CHECK, conditional accept using the database clock. See ARCHITECTURE.md.
 
-## Assumptions
-- Order body: `restaurant_id`, `items[{name, qty, price}]`, `delivery{lat,lng}`.
-- Payment marks an order paid; the restaurant then accepts.
-- A repeated webhook event id returns 200 and changes nothing.
+I use PostgreSQL locks and constraints, not Redis locks. The dispatch worker locks the order row with `FOR UPDATE`, checks that the order is still READY with no rider and no pending offer, then reserves one slot with `UPDATE riders SET load = load + 1 WHERE actor_id = :id AND load < capacity RETURNING actor_id` and inserts the offer in the same transaction. Partial unique indexes allow one pending offer and one accepted offer per order, and a CHECK keeps `0 <= load <= capacity`. Accept locks the order and then the offer, uses the database clock in `expires_at > now()`, and sets `rider_id` only when it is still null and the order is READY. Expiry, cancellation and delivery each release one slot once. The full flow and race table are in [ARCHITECTURE.md](ARCHITECTURE.md) and [RACES.md](RACES.md).
 
-## Test results
-Run locally on 2026-12-26 against real PostgreSQL 17.9 and Redis 8.12.2 (no live HTTPS URL is deployed from this environment):
-```
-$ pytest -q
-39 passed, 1 warning in 83.58s (0:01:23)
+## What I tested with real numbers
 
-$ python scripts/simulate.py --base-url http://127.0.0.1:8010 --webhook-secret sim-webhook-secret
-actors: riders=100 restaurants=2 customers=5 capacity=2
-orders: created=300 paid=300 ready=300 accepted=300
-offers: ignored=88 expired=88
-orders_delivered=300
-offers_expired=88
-orders_never_offered=0
-double_assignments=0
-max_rider_load=2
-p50_accept_latency_ms=1074.2
-p95_accept_latency_ms=4565.9
-capacity_violations=0 final_mismatches=0 http_errors=0 http_5xx=0 http_429=0 elapsed_s=192.2
-RESULT: PASS
-```
-Edge probes passed: forged/stale/replayed webhooks, illegal transitions, cross-owner order/offer access, 20 parallel creates with one idempotency key, 31 s expired accept, 60 s silent rider, SSE location/ETA events, and support answers matching the database with no LLM key. 100 concurrent SSE streams kept `/healthz` at 200 (about 10-38 ms).
+I ran `python -m pytest -q` from the active venv and got 42 passed, 1 warning in 103.60s. The warning is PyJWT's key-length warning for the 24-byte test secret in `tests/conftest.py`. The tests cover auth, error shapes, order fields, idempotency, every state transition, raw-body webhook signatures, offers and expiry, capacity races, SSE events, support grounding, admin delays and rate limits.
 
-## Known limits
-No refunds, menus, location history, road routing or batching. Item prices are client-supplied. No live HTTPS deployment yet: this environment has no hosting credentials or deploy tooling, so results above are from the local API with real Postgres and Redis.
+I ran `python scripts/simulate.py --base-url http://localhost:8000 --webhook-secret dev-webhook-secret` against the local API. It delivered 300 of 300 orders with 0 double assignments, 0 capacity violations, max rider load 2, 0 HTTP errors, 0 HTTP 5xx, 0 HTTP 429, p50 accept latency 1296.6 ms, p95 accept latency 5407.0 ms, in 221.7s, and printed `RESULT: PASS`. The run ignored and expired 72 offers. I also restarted Redis at 40 s and the API at 85 s during an earlier local 300-order run; all 300 orders delivered with 0 stuck orders, 0 load mismatches and 0 riders holding two slots for one order, with one Redis-down location ping returning 500 and being retried. The Redis shutdown test is in `tests/test_resilience.py`.
 
-## Docs
-[BLUEPRINT](BLUEPRINT.md) · [ARCHITECTURE](ARCHITECTURE.md) · [DECISIONS](DECISIONS.md) · [RACES](RACES.md) · [AGENTS](AGENTS.md)
+## What is missing
+
+I did not deploy it, so there is no live HTTPS URL and I could not run the simulator against a live host. The repo ships dev defaults for JWT, webhook, admin and Postgres credentials; override them before hosting. No LLM key is set locally, so support uses its template, and the LLM wording path is tested only against a local fake server. There is no frontend, no refunds, no menus, no location history, no road routing and no batching.
